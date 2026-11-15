@@ -1,0 +1,19 @@
+# 密钥
+.env
+
+# 学生的音视频及其衍生数据（原片、成片、抽出的音频、转写文字、统计结果）——不进仓库
+/数据/
+/storage/
+/analysis/cache/
+/analysis/out/
+
+# 依赖与构建产物
+.venv/
+__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
+
+# 其他
+.DS_Store
+*.log

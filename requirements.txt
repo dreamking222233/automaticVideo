@@ -1,0 +1,13 @@
+# Python 3.12 下验证过的版本
+
+# 后端
+fastapi==0.163.1
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33
+httpx==0.28.1
+python-dotenv==1.2.4
+numpy==2.5.4
+soundfile==0.14.0
+
+# 仅 analysis/ 下的分析、评测脚本需要
+scipy==1.18.1
