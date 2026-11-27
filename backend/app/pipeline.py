@@ -24,7 +24,7 @@ from .core import decide as decide_mod
 from .core import render, rhythm, script_align, script_infer
 from .core.cutlist import Energy, plan_cuts
 from .core.units import Unit, build_units
-from .providers import volc_asr
+from .providers import cos_store, volc_asr
 
 io_pool = ThreadPoolExecutor(8, thread_name_prefix="koubo-io")
 ffmpeg_sem = threading.Semaphore(2)  # 同时最多 2 个轻量 ffmpeg 任务
@@ -76,6 +76,11 @@ def _ffmpeg(args: list) -> None:
 def _prepare(v: dict) -> None:
     d, src = store.video_dir(v), store.source_path(v)
     if not src.exists():
+        cos_key = cos_store.has_file(d, src.name)
+        if cos_key:
+            store.update_video(v["id"], status="working", stage="拉取云端原片", progress=0, message="")
+            cos_store.pull_to_local(cos_key, src)
+    if not src.exists():
         raise PipelineError("原片文件不存在（可能已被清理）")
     store.update_video(v["id"], status="working", stage="读取视频", progress=0, message="")
     info = store.read_json(d / "info.json")
@@ -108,6 +113,16 @@ def _preview(v: dict) -> None:
                      "-vf", ",".join(chain), "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
                      "-g", info["fps"], "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", tmp])
             tmp.replace(d / "preview.mp4")
+        if cos_store.enabled():
+            try:
+                cos_store.put_file(
+                    d / "preview.mp4",
+                    f"batches/{v['batch_id']}/{v['id']}/preview.mp4",
+                    meta_dir=d,
+                    meta_name="preview.mp4",
+                )
+            except Exception:
+                traceback.print_exc()
         store.touch_batch(v["batch_id"])
     except Exception:  # 预览失败不影响剪辑
         traceback.print_exc()
@@ -164,12 +179,32 @@ def render_video(v: dict, force: bool = False) -> None:
             last[0] = p
             store.update_video(v["id"], progress=round(p, 3))
 
+    src = store.source_path(v)
+    if not src.exists():
+        cos_key = cos_store.has_file(d, src.name)
+        if cos_key:
+            store.update_video(v["id"], status="working", stage="拉取云端原片", progress=0)
+            cos_store.pull_to_local(cos_key, src)
     with render_sem:
         store.update_video(v["id"], stage="导出成片")
         tmp = d / "output.tmp.mp4"
-        res = render.render(store.source_path(v), cut["spans"], tmp, info=store.read_json(d / "info.json"), on_progress=on_progress)
+        res = render.render(src, cut["spans"], tmp, info=store.read_json(d / "info.json"), on_progress=on_progress)
         tmp.replace(d / "output.mp4")
         store.write_json(d / "rendered.json", cut["spans"])
+        # 清理旧的批次打包缓存，确保重新导出后下载到最新成片合集
+        for old_zip in store.batch_dir(v["batch_id"]).glob("outputs_*.zip"):
+            old_zip.unlink(missing_ok=True)
+        if cos_store.enabled():
+            store.update_video(v["id"], stage="同步云端成片")
+            try:
+                cos_store.put_file(
+                    d / "output.mp4",
+                    f"batches/{v['batch_id']}/{v['id']}/output.mp4",
+                    meta_dir=d,
+                    meta_name="output.mp4",
+                )
+            except Exception:
+                traceback.print_exc()
     store.update_video(v["id"], status="done", stage="完成", progress=1, stale=0, out_duration=round(res["duration"], 2))
 
 

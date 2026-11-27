@@ -6,20 +6,23 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import threading
 import time
+import urllib.parse
+import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from starlette.background import BackgroundTask
 
 from . import config, pipeline, store
 from .core import overview as overview_mod
+from .providers import cos_store
 
 logger = logging.getLogger("koubo.auth")
 
@@ -34,10 +37,19 @@ FRONTEND_DIST = config.ROOT / "frontend" / "dist"
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
 
 
+def _safe_ensure_cors() -> None:
+    try:
+        cos_store.ensure_cors()
+    except Exception:
+        logger.exception("启动时自动配置 COS CORS 失败")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     store.db()
     pipeline.recover()
+    if cos_store.enabled():
+        pipeline.io_pool.submit(_safe_ensure_cors)
     yield
 
 
@@ -252,12 +264,13 @@ def video_view(v: dict) -> dict:
     d = store.video_dir(v)
     cut = store.read_json(d / "cutlist.json", {"spans": [], "pauses": []})
     dec = store.read_json(d / "decision.json", {"decisions": []})
+    src_name = store.source_path(v).name
     return {
         **{k: v[k] for k in ("id", "batch_id", "filename", "idx", "status", "stage", "progress", "message",
                              "raw_duration", "out_duration", "cuts", "stale")},
-        "has_source": store.source_path(v).exists(),
-        "has_preview": (d / "preview.mp4").exists(),
-        "has_output": (d / "output.mp4").exists(),
+        "has_source": store.source_path(v).exists() or bool(cos_store.has_file(d, src_name)),
+        "has_preview": (d / "preview.mp4").exists() or bool(cos_store.has_file(d, "preview.mp4")),
+        "has_output": (d / "output.mp4").exists() or bool(cos_store.has_file(d, "output.mp4")),
         "has_cutlist": (d / "cutlist.json").exists(),
         "has_asr": (d / "asr.json").exists(),
         "has_decision": (d / "decision.json").exists(),
@@ -416,27 +429,188 @@ def batch_overview(bid: str) -> dict:
             "pause_after": [norms.get(p) for p in ends]}
 
 
+def _content_disposition(filename: str) -> str:
+    """生成同时兼容 RFC 5987 UTF-8 中文名与 ASCII 兜底的 Content-Disposition。"""
+    ext = Path(filename).suffix
+    return f"attachment; filename=\"download{ext}\"; filename*=UTF-8''{urllib.parse.quote(filename)}"
+
+
 @app.get("/api/batches/{bid}/download")
-def download_batch(bid: str) -> FileResponse:
+def download_batch(bid: str):
     b = need_batch(bid)
-    outs = [(v, store.video_dir(v) / "output.mp4") for v in store.list_videos(bid)]
-    outs = [(v, p) for v, p in outs if p.exists()]
+    bdir = store.batch_dir(bid)
+    outs: list[tuple[dict, Path]] = []
+    for v in store.list_videos(bid):
+        vdir = store.video_dir(v)
+        p = vdir / "output.mp4"
+        if not p.exists():
+            cos_key = cos_store.has_file(vdir, "output.mp4")
+            if cos_key:
+                cos_store.pull_to_local(cos_key, p)
+        if p.exists():
+            outs.append((v, p))
     if not outs:
         raise HTTPException(404, "还没有导出好的成片")
-    zpath = store.batch_dir(bid) / "outputs.zip"
-    used: set[str] = set()
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
-        for v, p in outs:
-            name = Path(v["filename"]).stem + ".mp4"
-            while name in used:
-                name = Path(name).stem + "_" + v["id"][:4] + ".mp4"
-            used.add(name)
-            z.write(p, name)
-    return FileResponse(zpath, filename=f"{b['name']}.zip", media_type="application/zip",
-                        background=BackgroundTask(zpath.unlink, missing_ok=True))
+
+    # 按成片清单和时间戳生成稳定压缩包缓存，避免重复压缩并支持断点续传/COS 直下
+    sig = [(v["id"], int(p.stat().st_mtime), p.stat().st_size) for v, p in outs]
+    digest = hashlib.sha1(json.dumps(sig).encode("utf-8")).hexdigest()[:8]
+    zname = f"outputs_{digest}.zip"
+    zpath = bdir / zname
+    if not zpath.exists():
+        for old_zip in bdir.glob("outputs_*.zip"):
+            old_zip.unlink(missing_ok=True)
+        tmp = bdir / f"{zname}.tmp"
+        used: set[str] = set()
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
+            for v, p in outs:
+                name = Path(v["filename"]).stem + ".mp4"
+                while name in used:
+                    name = Path(name).stem + "_" + v["id"][:4] + ".mp4"
+                used.add(name)
+                z.write(p, name)
+        tmp.replace(zpath)
+
+    dl_name = f"{b['name']}.zip"
+    if cos_store.enabled():
+        cos_key = cos_store.has_file(bdir, zname)
+        if not cos_key:
+            try:
+                cos_key = f"batches/{bid}/{zname}"
+                cos_store.put_file(zpath, cos_key, meta_dir=bdir, meta_name=zname)
+            except Exception:
+                logger.exception("同步打包 zip 至 COS 失败，回退 Nginx/本地发送")
+                cos_key = None
+        if cos_key:
+            url = cos_store.presign_url(
+                "GET",
+                cos_key,
+                {"response-content-type": "application/zip", "response-content-disposition": _content_disposition(dl_name)},
+                expires=7200,
+            )
+            return RedirectResponse(url, status_code=302)
+
+    if config.NGINX_ACCEL_PREFIX:
+        prefix = config.NGINX_ACCEL_PREFIX.rstrip("/")
+        return Response(
+            status_code=200,
+            media_type="application/zip",
+            headers={
+                "X-Accel-Redirect": f"{prefix}/batches/{bid}/{zname}",
+                "Content-Disposition": _content_disposition(dl_name),
+                "Accept-Ranges": "bytes",
+            },
+        )
+    return FileResponse(zpath, filename=dl_name, media_type="application/zip")
 
 
 # ---------- 视频 ----------
+class CosInitIn(BaseModel):
+    filename: str
+    size: int
+
+
+class PartItem(BaseModel):
+    part_number: int
+    etag: str
+
+
+class CosCompleteIn(BaseModel):
+    vid: str
+    filename: str
+    key: str
+    size: int
+    upload_id: str | None = None
+    parts: list[PartItem] = []
+
+
+class CosAbortIn(BaseModel):
+    vid: str
+    key: str
+    upload_id: str
+
+
+def _bg_pull_source(key: str, dst: Path) -> None:
+    try:
+        cos_store.pull_to_local(key, dst)
+    except Exception:
+        logger.exception("后台预拉取 COS 原片失败 key=%s", key)
+
+
+@app.post("/api/batches/{bid}/videos/cos-init")
+def cos_upload_init(bid: str, body: CosInitIn) -> dict:
+    """初始化视频直传：优先下发腾讯云 COS 分片/直传签名 URL，未配 COS 则回退本地模式。"""
+    need_batch(bid)
+    guard_idle(bid)
+    filename = Path(body.filename or "video.mov").name
+    ext = Path(filename).suffix.lower()
+    if ext not in VIDEO_EXTS:
+        raise HTTPException(400, f"不支持的文件类型：{filename}（支持 mov / mp4）")
+    if not cos_store.enabled():
+        return {"mode": "local"}
+
+    vid = uuid.uuid4().hex[:10]
+    key = f"batches/{bid}/{vid}/source{ext}"
+    size = max(0, int(body.size))
+    if size <= 8 * 1024 * 1024:
+        return {
+            "mode": "cos_put",
+            "vid": vid,
+            "key": key,
+            "put_url": cos_store.presign_url("PUT", key, expires=3600),
+        }
+
+    # 分片大小不少于 8MB，同时确保总分片数 <= 500
+    part_size = max(8 * 1024 * 1024, ((size + 499) // 500 + 1048575) & ~1048575)
+    num_parts = (size + part_size - 1) // part_size
+    upload_id = cos_store.init_multipart(key)
+    part_urls = [
+        cos_store.presign_url("PUT", key, {"partNumber": str(i), "uploadId": upload_id}, expires=7200)
+        for i in range(1, num_parts + 1)
+    ]
+    return {
+        "mode": "cos_multipart",
+        "vid": vid,
+        "key": key,
+        "upload_id": upload_id,
+        "part_size": part_size,
+        "part_urls": part_urls,
+    }
+
+
+@app.post("/api/batches/{bid}/videos/cos-complete")
+def cos_upload_complete(bid: str, body: CosCompleteIn) -> dict:
+    """确认 COS 直传完成并入库，同时异步预拉回服务器本地。"""
+    need_batch(bid)
+    guard_idle(bid)
+    if not re.fullmatch(r"[0-9a-f]{10}", body.vid):
+        raise HTTPException(400, "非法的视频标识")
+    filename = Path(body.filename or "video.mov").name
+    ext = Path(filename).suffix.lower()
+    if ext not in VIDEO_EXTS:
+        raise HTTPException(400, f"不支持的文件类型：{filename}（支持 mov / mp4）")
+    expected_key = f"batches/{bid}/{body.vid}/source{ext}"
+    if body.key != expected_key:
+        raise HTTPException(400, "非法的对象路径")
+
+    if body.upload_id:
+        cos_store.complete_multipart(body.key, body.upload_id, [p.model_dump() for p in body.parts])
+
+    v = store.add_video(bid, filename, vid=body.vid)
+    vdir = store.video_dir(v)
+    cos_store.record_meta(vdir, f"source{ext}", body.key, body.size)
+    pipeline.io_pool.submit(_bg_pull_source, body.key, store.source_path(v))
+    return video_view(store.get_video(v["id"]))
+
+
+@app.post("/api/batches/{bid}/videos/cos-abort")
+def cos_upload_abort(bid: str, body: CosAbortIn) -> dict:
+    """取消失败的 COS 分片上传，清理残留碎片。"""
+    need_batch(bid)
+    if not re.fullmatch(r"[0-9a-f]{10}", body.vid) or not body.key.startswith(f"batches/{bid}/{body.vid}/"):
+        raise HTTPException(400, "非法的对象路径")
+    cos_store.abort_multipart(body.key, body.upload_id)
+    return {"ok": True}
 @app.post("/api/batches/{bid}/videos")
 async def upload_video(bid: str, file: UploadFile) -> dict:
     need_batch(bid)
@@ -511,7 +685,7 @@ def edit_decisions(vid: str, body: EditIn) -> dict:
 @app.post("/api/videos/{vid}/render")
 def rerender(vid: str) -> dict:
     v = need_video(vid)
-    if not store.source_path(v).exists():
+    if not store.source_path(v).exists() and not cos_store.has_file(store.video_dir(v), store.source_path(v).name):
         raise HTTPException(409, "原片已被清理，无法重新导出")
     try:
         pipeline.start_render(vid)
@@ -520,20 +694,36 @@ def rerender(vid: str) -> dict:
     return video_view(store.get_video(vid))
 
 
-def _file(v: dict, name: str, download_name: str | None = None) -> FileResponse:
-    p = store.video_dir(v) / name
+def _file(v: dict, name: str, download_name: str | None = None):
+    d = store.video_dir(v)
+    p = d / name
+    cos_key = cos_store.has_file(d, name)
+    if cos_key:
+        params = {"response-content-type": "video/mp4"}
+        if download_name:
+            params["response-content-disposition"] = _content_disposition(download_name)
+        return RedirectResponse(cos_store.presign_url("GET", cos_key, params, expires=7200), status_code=302)
     if not p.exists():
         raise HTTPException(404, "文件还没有生成")
+    if config.NGINX_ACCEL_PREFIX:
+        prefix = config.NGINX_ACCEL_PREFIX.rstrip("/")
+        headers = {
+            "X-Accel-Redirect": f"{prefix}/batches/{v['batch_id']}/{v['id']}/{name}",
+            "Accept-Ranges": "bytes",
+        }
+        if download_name:
+            headers["Content-Disposition"] = _content_disposition(download_name)
+        return Response(status_code=200, media_type="video/mp4", headers=headers)
     return FileResponse(p, media_type="video/mp4", filename=download_name)
 
 
 @app.get("/api/videos/{vid}/preview")
-def video_preview(vid: str) -> FileResponse:
+def video_preview(vid: str):
     return _file(need_video(vid), "preview.mp4")
 
 
 @app.get("/api/videos/{vid}/output")
-def video_output(vid: str, download: int = 0) -> FileResponse:
+def video_output(vid: str, download: int = 0):
     v = need_video(vid)
     return _file(v, "output.mp4", Path(v["filename"]).stem + ".mp4" if download else None)
 

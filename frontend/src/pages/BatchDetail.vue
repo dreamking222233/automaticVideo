@@ -14,7 +14,7 @@ const snap = ref<Snapshot | null>(null)
 const overview = ref<Overview | null>(null)
 const scriptDraft = ref('')
 const scriptDirty = ref(false)
-const uploads = ref<{ name: string; progress: number; error: string }[]>([])
+const uploads = ref<{ uid: string; name: string; progress: number; error: string }[]>([])
 const playing = ref<VideoView | null>(null)
 const dragOver = ref(false)
 const showScriptPreview = ref(false)
@@ -246,18 +246,34 @@ async function saveScript() {
   }, '稿子已保存')
 }
 
+let uploadUidSeq = 0
+
 async function addFiles(files: FileList | File[] | null) {
   if (!files) return
-  for (const file of Array.from(files)) {
-    uploads.value.push({ name: file.name, progress: 0, error: '' })
-    const row = uploads.value[uploads.value.length - 1]
-    try {
-      await uploadVideo(props.id, file, (p) => (row.progress = p))
-      row.progress = 1
-    } catch (e) {
-      row.error = (e as Error).message
+  const list = Array.from(files)
+  if (!list.length) return
+
+  // 先将本批选择的文件全部加入队列，再以 3 路文件并发池上传
+  const jobs = list.map((file) => {
+    const row = { uid: `${++uploadUidSeq}-${file.name}`, name: file.name, progress: 0, error: '' }
+    uploads.value.push(row)
+    return { file, row: uploads.value[uploads.value.length - 1] }
+  })
+
+  const FILE_CONCURRENCY = 3
+  let cursor = 0
+  async function worker() {
+    while (cursor < jobs.length) {
+      const { file, row } = jobs[cursor++]
+      try {
+        await uploadVideo(props.id, file, (p) => (row.progress = p))
+        row.progress = 1
+      } catch (e) {
+        row.error = (e as Error).message
+      }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(FILE_CONCURRENCY, jobs.length) }, worker))
   uploads.value = uploads.value.filter((u) => u.error)
 }
 
@@ -439,7 +455,7 @@ onBeforeUnmount(() => source?.close())
               </label>
               <div class="drop-hint">支持 .mov / .mp4 / .m4v</div>
             </div>
-            <div v-for="u in uploads" :key="u.name" class="uploading">
+            <div v-for="u in uploads" :key="u.uid" class="uploading">
               <span>{{ u.name }}</span>
               <span v-if="u.error" class="err">{{ u.error }}</span>
               <NProgress v-else type="line" :percentage="Math.round(u.progress * 100)" :height="4" style="width: 220px" />

@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from . import config
+from .providers import cos_store
 
 STORAGE = config.ROOT / "storage"
 BATCHES = STORAGE / "batches"
@@ -96,6 +97,8 @@ def delete_batch(bid: str) -> None:
     _exec("DELETE FROM videos WHERE batch_id = ?", (bid,))
     _exec("DELETE FROM batches WHERE id = ?", (bid,))
     shutil.rmtree(batch_dir(bid), ignore_errors=True)
+    if cos_store.enabled():
+        threading.Thread(target=cos_store.delete_prefix, args=(f"batches/{bid}/",), daemon=True).start()
 
 
 def batch_dir(bid: str) -> Path:
@@ -103,8 +106,8 @@ def batch_dir(bid: str) -> Path:
 
 
 # ---------- 视频 ----------
-def add_video(bid: str, filename: str) -> dict:
-    vid, now = uuid.uuid4().hex[:10], time.time()
+def add_video(bid: str, filename: str, vid: str | None = None) -> dict:
+    vid, now = vid or uuid.uuid4().hex[:10], time.time()
     ext = Path(filename).suffix.lower() or ".mov"
     n = _rows("SELECT COALESCE(MAX(idx), -1) + 1 AS n FROM videos WHERE batch_id = ?", (bid,))[0]["n"]
     _exec("INSERT INTO videos (id, batch_id, filename, ext, idx, created_at) VALUES (?,?,?,?,?,?)",
@@ -136,6 +139,12 @@ def delete_video(vid: str) -> None:
         _exec("DELETE FROM videos WHERE id = ?", (vid,))
         shutil.rmtree(video_dir(v), ignore_errors=True)
         touch_batch(v["batch_id"])
+        if cos_store.enabled():
+            threading.Thread(
+                target=cos_store.delete_prefix,
+                args=(f"batches/{v['batch_id']}/{vid}/",),
+                daemon=True,
+            ).start()
 
 
 def video_dir_of(bid: str, vid: str) -> Path:
@@ -178,12 +187,24 @@ INTERMEDIATE = ("source", "audio.wav", "preview.mp4")
 
 
 def clean_intermediate(bid: str) -> int:
-    """删掉原片副本、音频、预览小样，只留成片。返回释放的字节数。"""
+    """删掉原片副本、音频、预览小样（含云端 COS 对应中间文件），只留成片。返回释放的字节数。"""
     freed = 0
+    cos_keys: list[str] = []
     for v in list_videos(bid):
-        for f in video_dir(v).iterdir():
+        vdir = video_dir(v)
+        removed_local: set[str] = set()
+        for f in vdir.iterdir():
             if f.is_file() and (f.name in INTERMEDIATE or f.stem == "source"):
                 freed += f.stat().st_size
+                removed_local.add(f.name)
                 f.unlink()
+        if cos_store.enabled():
+            src_name = f"source{v['ext']}"
+            for key, size in cos_store.remove_meta(vdir, [src_name, "preview.mp4"]):
+                cos_keys.append(key)
+                if Path(key).name not in removed_local:
+                    freed += size
+    if cos_keys:
+        threading.Thread(target=cos_store.delete_keys, args=(cos_keys,), daemon=True).start()
     touch_batch(bid)
     return freed
