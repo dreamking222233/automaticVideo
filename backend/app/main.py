@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -41,8 +42,9 @@ def _safe_ensure_cors() -> None:
     try:
         cos_store.ensure_cors()
         cos_store.ensure_accelerate()
+        cos_store.ensure_lifecycle()
     except Exception:
-        logger.exception("启动时初始化 COS CORS/全球加速失败")
+        logger.exception("启动时初始化 COS CORS/全球加速/生命周期失败")
 
 
 @asynccontextmanager
@@ -584,9 +586,16 @@ class CosAbortIn(BaseModel):
     upload_id: str
 
 
-def _bg_pull_source(key: str, dst: Path) -> None:
+def _bg_pull_source(vid: str, bid: str, key: str, dst: Path) -> None:
     try:
+        # 拉取前后两次校验批次/视频仍存在，防止用户删除后后台线程又把文件写回本地磁盘
+        if store.get_video(vid) is None or store.get_batch(bid) is None:
+            return
         cos_store.pull_to_local(key, dst)
+        if store.get_batch(bid) is None:
+            shutil.rmtree(store.batch_dir(bid), ignore_errors=True)
+        elif store.get_video(vid) is None:
+            shutil.rmtree(dst.parent, ignore_errors=True)
     except Exception:
         logger.exception("后台预拉取 COS 原片失败 key=%s", key)
 
@@ -662,7 +671,7 @@ def cos_upload_complete(bid: str, body: CosCompleteIn) -> dict:
     v = store.add_video(bid, filename, vid=body.vid)
     vdir = store.video_dir(v)
     cos_store.record_meta(vdir, f"source{ext}", body.key, body.size)
-    pipeline.io_pool.submit(_bg_pull_source, body.key, store.source_path(v))
+    pipeline.io_pool.submit(_bg_pull_source, v["id"], bid, body.key, store.source_path(v))
     return video_view(store.get_video(v["id"]))
 
 

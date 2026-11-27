@@ -515,8 +515,11 @@ def list_prefix(prefix: str) -> list[str]:
         return []
     keys: list[str] = []
     marker = ""
+    clean = prefix.lstrip("/")
     while True:
-        params = {"prefix": prefix.lstrip("/"), "max-keys": "1000"}
+        params: dict[str, str] = {"max-keys": "1000"}
+        if clean:
+            params["prefix"] = clean
         if marker:
             params["marker"] = marker
         r = _retry_request("GET", "/", params=params, timeout=30.0)
@@ -541,8 +544,52 @@ def list_prefix(prefix: str) -> list[str]:
     return keys
 
 
+def abort_prefix_uploads(prefix: str) -> int:
+    """清理指定前缀下所有未合并的 COS 分片上传碎片，返回中止数量。"""
+    if not enabled():
+        return 0
+    clean = prefix.lstrip("/")
+    uploads: list[tuple[str, str]] = []
+    key_marker = ""
+    uid_marker = ""
+    while True:
+        params: dict[str, str] = {"uploads": "", "max-uploads": "1000"}
+        if clean:
+            params["prefix"] = clean
+        if key_marker:
+            params["key-marker"] = key_marker
+        if uid_marker:
+            params["upload-id-marker"] = uid_marker
+        r = _retry_request("GET", "/", params=params, timeout=30.0)
+        if r.status_code != 200:
+            logger.warning("列举 COS 未完成分片失败 prefix=%s status=%s", prefix, r.status_code)
+            break
+        root = ET.fromstring(r.text)
+        ns = ""
+        if root.tag.startswith("{"):
+            ns = root.tag.split("}", 1)[0] + "}"
+        for up_el in root.findall(f"{ns}Upload"):
+            k_el = up_el.find(f"{ns}Key")
+            u_el = up_el.find(f"{ns}UploadId")
+            if k_el is not None and k_el.text and u_el is not None and u_el.text:
+                uploads.append((k_el.text, u_el.text))
+        trunc_el = root.find(f"{ns}IsTruncated")
+        nk_el = root.find(f"{ns}NextKeyMarker")
+        nu_el = root.find(f"{ns}NextUploadIdMarker")
+        if trunc_el is not None and trunc_el.text == "true" and nk_el is not None and nk_el.text:
+            key_marker = nk_el.text
+            uid_marker = nu_el.text if nu_el is not None and nu_el.text else ""
+        else:
+            break
+    for k, uid in uploads:
+        abort_multipart(k, uid)
+    if uploads:
+        logger.info("已清理 COS 未完成分片碎片 prefix=%s count=%d", prefix, len(uploads))
+    return len(uploads)
+
+
 def delete_prefix(prefix: str) -> None:
-    """删除指定前缀下的所有 COS 对象（供删除视频/批次调用）。"""
+    """彻底删除指定前缀下的所有 COS 对象及未完成分片碎片（供删除视频/批次调用）。"""
     if not enabled():
         return
     try:
@@ -550,4 +597,43 @@ def delete_prefix(prefix: str) -> None:
         if keys:
             delete_keys(keys)
     except Exception as e:
-        logger.warning("清理 COS 前缀失败 prefix=%s err=%s", prefix, e)
+        logger.warning("清理 COS 前缀对象失败 prefix=%s err=%s", prefix, e)
+    try:
+        abort_prefix_uploads(prefix)
+    except Exception as e:
+        logger.warning("清理 COS 前缀分片碎片失败 prefix=%s err=%s", prefix, e)
+
+
+def ensure_lifecycle() -> None:
+    """设置存储桶生命周期规则：自动清理超过 1 天未合并的孤儿分片碎片（不影响任何正常文件）。"""
+    if not enabled():
+        return
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<LifecycleConfiguration>"
+        "<Rule>"
+        "<ID>koubo-abort-incomplete-parts</ID>"
+        "<Filter><Prefix></Prefix></Filter>"
+        "<Status>Enabled</Status>"
+        "<AbortIncompleteMultipartUpload>"
+        "<DaysAfterInitiation>1</DaysAfterInitiation>"
+        "</AbortIncompleteMultipartUpload>"
+        "</Rule>"
+        "</LifecycleConfiguration>"
+    ).encode("utf-8")
+    md5_b64 = base64.b64encode(hashlib.md5(xml_body).digest()).decode("ascii")
+    try:
+        r = _retry_request(
+            "PUT",
+            "/",
+            params={"lifecycle": ""},
+            headers={"Content-Type": "application/xml", "Content-MD5": md5_b64},
+            content=xml_body,
+            timeout=20.0,
+        )
+        if r.status_code not in (200, 204):
+            logger.warning("设置 COS 生命周期规则未生效 status=%s body=%s", r.status_code, r.text[:200])
+        else:
+            logger.info("COS 孤儿分片清理生命周期规则已就绪 bucket=%s", config.COS_BUCKET)
+    except Exception as e:
+        logger.warning("设置 COS 生命周期规则失败 bucket=%s err=%s", config.COS_BUCKET, e)

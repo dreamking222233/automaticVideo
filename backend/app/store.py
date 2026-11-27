@@ -98,7 +98,7 @@ def delete_batch(bid: str) -> None:
     _exec("DELETE FROM batches WHERE id = ?", (bid,))
     shutil.rmtree(batch_dir(bid), ignore_errors=True)
     if cos_store.enabled():
-        threading.Thread(target=cos_store.delete_prefix, args=(f"batches/{bid}/",), daemon=True).start()
+        cos_store.delete_prefix(f"batches/{bid}/")
 
 
 def batch_dir(bid: str) -> Path:
@@ -136,15 +136,19 @@ def update_video(vid: str, **fields) -> None:
 def delete_video(vid: str) -> None:
     v = get_video(vid)
     if v:
+        bid = v["batch_id"]
         _exec("DELETE FROM videos WHERE id = ?", (vid,))
         shutil.rmtree(video_dir(v), ignore_errors=True)
-        touch_batch(v["batch_id"])
+        bdir = batch_dir(bid)
+        for old_zip in bdir.glob("outputs_*.zip"):
+            old_zip.unlink(missing_ok=True)
+        touch_batch(bid)
         if cos_store.enabled():
-            threading.Thread(
-                target=cos_store.delete_prefix,
-                args=(f"batches/{v['batch_id']}/{vid}/",),
-                daemon=True,
-            ).start()
+            zip_names = [k for k in cos_store.read_meta(bdir) if k.startswith("outputs_") and k.endswith(".zip")]
+            if zip_names:
+                removed = cos_store.remove_meta(bdir, zip_names)
+                cos_store.delete_keys([k for k, _ in removed])
+            cos_store.delete_prefix(f"batches/{bid}/{vid}/")
 
 
 def video_dir_of(bid: str, vid: str) -> Path:
