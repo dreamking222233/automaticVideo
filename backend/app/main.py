@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
+import logging
+import threading
+import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -16,6 +21,15 @@ from starlette.background import BackgroundTask
 from . import config, pipeline, store
 from .core import overview as overview_mod
 
+logger = logging.getLogger("koubo.auth")
+
+FRONT_AUTH_OPEN_PATHS = {"/api/auth/status", "/api/auth/login"}
+SESSION_COOKIE = "koubo_session"
+SESSION_MAX_AGE = 30 * 86400
+LOGIN_WINDOW_SEC = 300
+LOGIN_MAX_FAILURES = 5
+_login_failures: dict[str, list[float]] = {}
+_auth_lock = threading.Lock()
 FRONTEND_DIST = config.ROOT / "frontend" / "dist"
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
 
@@ -28,6 +42,110 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="智能口播剪辑", lifespan=lifespan)
+
+
+def _session_token() -> str:
+    """基于 ACCESS_PASSWORD 派生稳定会话令牌：重启不失效，修改密码即全部失效。"""
+    return hmac.new(
+        config.ACCESS_PASSWORD.encode("utf-8"),
+        b"koubo-web-session-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _client_ip(request: Request) -> str:
+    """提取真实客户端 IP（兼容 Nginx 反代头）。"""
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _is_authenticated(request: Request) -> bool:
+    """未配置 ACCESS_PASSWORD 时直接放行；否则校验会话 Cookie 或 Bearer 密码。"""
+    if not config.ACCESS_PASSWORD:
+        return True
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if token and hmac.compare_digest(token, _session_token()):
+        return True
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        secret = auth[7:].strip()
+        if hmac.compare_digest(secret, config.ACCESS_PASSWORD):
+            return True
+    return False
+
+
+@app.middleware("http")
+async def auth_guard(request: Request, call_next):
+    """拦截未认证的 /api/* 请求；静态页面交由前端渲染密码登录门禁。"""
+    path = request.url.path
+    if config.ACCESS_PASSWORD and path.startswith("/api/") and path not in FRONT_AUTH_OPEN_PATHS:
+        if not _is_authenticated(request):
+            ip = _client_ip(request)
+            logger.warning("未授权接口访问被拒绝 ip=%s path=%s", ip, path)
+            return JSONResponse({"detail": "请先登录验证访问密码"}, status_code=401)
+    return await call_next(request)
+
+
+class LoginIn(BaseModel):
+    password: str = ""
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> dict:
+    return {"enabled": bool(config.ACCESS_PASSWORD), "authenticated": _is_authenticated(request)}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn, request: Request) -> JSONResponse:
+    if not config.ACCESS_PASSWORD:
+        return JSONResponse({"ok": True})
+
+    ip = _client_ip(request)
+    now = time.time()
+    with _auth_lock:
+        recent = [ts for ts in _login_failures.get(ip, []) if now - ts < LOGIN_WINDOW_SEC]
+        if recent:
+            _login_failures[ip] = recent
+        else:
+            _login_failures.pop(ip, None)
+        if len(recent) >= LOGIN_MAX_FAILURES:
+            logger.warning("登录失败次数过多，临时限流 ip=%s count=%d", ip, len(recent))
+            raise HTTPException(429, "密码错误次数过多，请 5 分钟后再试")
+
+    if not hmac.compare_digest(body.password, config.ACCESS_PASSWORD):
+        with _auth_lock:
+            failures = [ts for ts in _login_failures.get(ip, []) if now - ts < LOGIN_WINDOW_SEC]
+            failures.append(now)
+            _login_failures[ip] = failures
+            fail_count = len(failures)
+        logger.warning("登录密码错误 ip=%s fail_count=%d", ip, fail_count)
+        raise HTTPException(401, "访问密码错误")
+
+    with _auth_lock:
+        _login_failures.pop(ip, None)
+    logger.info("访问验证通过 ip=%s", ip)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        key=SESSION_COOKIE,
+        value=_session_token(),
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout() -> JSONResponse:
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=SESSION_COOKIE, path="/")
+    return resp
 
 
 # ---------- 工具 ----------
@@ -45,8 +163,95 @@ def need_video(vid: str) -> dict:
     return v
 
 
+def _decision_summary(decisions: list[dict]) -> dict:
+    """汇总 AI 片段去留决策统计，供批次总览与视频卡片直接展示。"""
+    reasons: dict[str, int] = {}
+    kept = 0
+    edited = 0
+    for d in decisions:
+        if d.get("keep"):
+            kept += 1
+        else:
+            r = d.get("reason") or "其他"
+            reasons[r] = reasons.get(r, 0) + 1
+        if d.get("edited"):
+            edited += 1
+    total = len(decisions)
+    return {
+        "total": total,
+        "kept": kept,
+        "dropped": total - kept,
+        "edited": edited,
+        "reasons": reasons,
+    }
+
+
+def _build_blades(units: list, decisions: list[dict], spans: list[dict], pauses: list[dict]) -> list[dict]:
+    """根据保留区间、停顿记录与片段决策，反推每一刀在原片与成片中的精确位置及剪除内容。"""
+    if len(spans) < 2:
+        return []
+
+    dec_map = {d["id"]: d for d in decisions}
+    unit_map = {u.id: u for u in units}
+    pause_map = {(p.get("unit_before"), p.get("unit_after")): p for p in pauses}
+
+    blades: list[dict] = []
+    cum_out = 0.0
+    for i in range(len(spans) - 1):
+        cur_sp = spans[i]
+        nxt_sp = spans[i + 1]
+        cum_out += max(0.0, cur_sp["end"] - cur_sp["start"])
+
+        # 优先按前后边界片段编号精确匹配停顿记录；未命中时按序号兜底
+        pause_item = pause_map.get((cur_sp["unit_to"], nxt_sp["unit_from"]))
+        if pause_item is None and i < len(pauses):
+            pause_item = pauses[i]
+
+        # 收集夹在两段保留区间之间的所有被剪除语音片段及 AI 理由
+        dropped_units = []
+        for uid in range(cur_sp["unit_to"] + 1, nxt_sp["unit_from"]):
+            u = unit_map.get(uid)
+            if u is None:
+                continue
+            d = dec_map.get(uid, {})
+            if d.get("keep"):
+                continue
+            dropped_units.append({
+                "id": u.id,
+                "start": u.start,
+                "end": u.end,
+                "text": u.text,
+                "is_main": u.is_main,
+                "reason": d.get("reason", "剪除"),
+                "note": d.get("note", ""),
+            })
+
+        cut_start = cur_sp["end"]
+        cut_end = nxt_sp["start"]
+        kind = pause_item.get("kind") if pause_item else ("接缝" if dropped_units else "收紧停顿")
+        raw_norm = pause_item.get("norm") if pause_item else None
+
+        blades.append({
+            "index": i + 1,
+            "cut_start": cut_start,
+            "cut_end": cut_end,
+            "cut_duration": round(max(0.0, cut_end - cut_start), 2),
+            "out_time": round(cum_out, 2),
+            "kind": kind,
+            "pause_before": pause_item.get("before") if pause_item else None,
+            "pause_after": pause_item.get("after") if pause_item else None,
+            "norm": round(raw_norm, 2) if raw_norm is not None else None,
+            "unit_before": cur_sp["unit_to"],
+            "unit_after": nxt_sp["unit_from"],
+            "dropped_units": dropped_units,
+        })
+    return blades
+
+
 def video_view(v: dict) -> dict:
     d = store.video_dir(v)
+    cut = store.read_json(d / "cutlist.json", {"spans": [], "pauses": []})
+    dec = store.read_json(d / "decision.json", {"decisions": []})
     return {
         **{k: v[k] for k in ("id", "batch_id", "filename", "idx", "status", "stage", "progress", "message",
                              "raw_duration", "out_duration", "cuts", "stale")},
@@ -54,6 +259,11 @@ def video_view(v: dict) -> dict:
         "has_preview": (d / "preview.mp4").exists(),
         "has_output": (d / "output.mp4").exists(),
         "has_cutlist": (d / "cutlist.json").exists(),
+        "has_asr": (d / "asr.json").exists(),
+        "has_decision": (d / "decision.json").exists(),
+        "spans": cut.get("spans", []),
+        "pauses": cut.get("pauses", []),
+        "decision_summary": _decision_summary(dec.get("decisions", [])),
     }
 
 
@@ -97,6 +307,9 @@ def list_batches() -> list[dict]:
             "video_count": len(vs),
             "done_count": sum(v["status"] == "done" for v in vs),
             "size": store.dir_size(store.batch_dir(b["id"])),
+            "total_raw_duration": round(sum(v["raw_duration"] or 0 for v in vs), 2),
+            "total_out_duration": round(sum(v["out_duration"] or 0 for v in vs), 2),
+            "total_cuts": sum(v["cuts"] or 0 for v in vs),
         })
     return out
 
@@ -253,7 +466,7 @@ def delete_video(vid: str) -> dict:
 
 @app.get("/api/videos/{vid}")
 def get_video(vid: str) -> dict:
-    """确认页用：片段列表、每个片段的决定、剪辑表、停顿处理"""
+    """确认页用：片段列表、每个片段的决定、剪辑表、停顿处理与逐刀明细"""
     v = need_video(vid)
     d = store.video_dir(v)
     try:
@@ -261,14 +474,22 @@ def get_video(vid: str) -> dict:
         decisions = pipeline.load_decisions(v)
     except pipeline.PipelineError as e:
         raise HTTPException(409, str(e))
+    info = store.read_json(d / "info.json", {})
     cut = store.read_json(d / "cutlist.json", {"spans": [], "pauses": []})
+    spans = cut.get("spans", [])
+    pauses = cut.get("pauses", [])
+    head_trim = round(spans[0]["start"], 2) if spans else 0.0
+    tail_trim = round(max(0.0, info.get("duration", 0.0) - spans[-1]["end"]), 2) if spans else 0.0
     return {
         "video": video_view(v),
-        "info": store.read_json(d / "info.json", {}),
-        "units": [{"id": u.id, "start": u.start, "end": u.end, "text": u.text, "is_main": u.is_main} for u in units],
+        "info": info,
+        "units": [{"id": u.id, "start": u.start, "end": u.end, "text": u.text, "is_main": u.is_main, "gap_before": u.gap_before} for u in units],
         "decisions": decisions,
-        "spans": cut["spans"],
-        "pauses": cut["pauses"],
+        "spans": spans,
+        "pauses": pauses,
+        "blades": _build_blades(units, decisions, spans, pauses),
+        "head_trim": head_trim,
+        "tail_trim": tail_trim,
     }
 
 

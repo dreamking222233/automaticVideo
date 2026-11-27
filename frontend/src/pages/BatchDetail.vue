@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import {
-  NAlert, NButton, NCard, NEmpty, NInput, NModal, NPopconfirm, NProgress, NSpace, NTag, NTooltip, useMessage,
+  NAlert, NButton, NEmpty, NInput, NModal, NPopconfirm, NProgress, NSpace, NTooltip, useMessage,
 } from 'naive-ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, fmt, STATUS_TEXT, STATUS_TYPE, uploadVideo, type Overview, type Snapshot, type VideoView } from '../api'
+import { api, fmt, STATUS_TEXT, uploadVideo, type Overview, type Pause, type Snapshot, type Span, type VideoView } from '../api'
 
 const props = defineProps<{ id: string }>()
 const router = useRouter()
@@ -17,6 +17,8 @@ const scriptDirty = ref(false)
 const uploads = ref<{ name: string; progress: number; error: string }[]>([])
 const playing = ref<VideoView | null>(null)
 const dragOver = ref(false)
+const showScriptPreview = ref(false)
+const showImportDrawer = ref(false)
 let source: EventSource | null = null
 
 const busy = computed(() => !!snap.value?.running)
@@ -25,9 +27,189 @@ const hasResults = computed(() => !!snap.value?.videos.some((v) => v.has_cutlist
 const hasOutputs = computed(() => !!snap.value?.videos.some((v) => v.has_output))
 const analysed = computed(() => !!snap.value?.script.sentences.length)
 
+const batchStats = computed(() => {
+  const vs = snap.value?.videos ?? []
+  const total = vs.length
+  const done = vs.filter((v) => v.status === 'done').length
+  const asrDone = vs.filter((v) => v.has_asr).length
+  const decDone = vs.filter((v) => v.has_decision).length
+  const cutDone = vs.filter((v) => v.has_cutlist).length
+  const outDone = vs.filter((v) => v.has_output).length
+
+  const rawTotal = vs.reduce((s, v) => s + (v.raw_duration || 0), 0)
+  const outTotal = vs.reduce((s, v) => s + (v.out_duration || 0), 0)
+  const trimmedTotal = Math.max(0, rawTotal - outTotal)
+  const trimPct = rawTotal > 0 && outTotal > 0 ? Math.round((trimmedTotal / rawTotal) * 100) : 0
+
+  let totalCuts = 0
+  let spliceCuts = 0
+  let pauseCuts = 0
+  let keptUnits = 0
+  let droppedUnits = 0
+  const reasonCounts: Record<string, number> = {}
+
+  for (const v of vs) {
+    totalCuts += v.cuts ?? 0
+    for (const p of v.pauses || []) {
+      if (p.kind === '收紧停顿') pauseCuts += 1
+      else spliceCuts += 1
+    }
+    const ds = v.decision_summary
+    if (ds) {
+      keptUnits += ds.kept || 0
+      droppedUnits += ds.dropped || 0
+      for (const [k, cnt] of Object.entries(ds.reasons || {})) {
+        reasonCounts[k] = (reasonCounts[k] || 0) + cnt
+      }
+    }
+  }
+
+  const topReasons = Object.entries(reasonCounts).sort((a, b) => b[1] - a[1])
+
+  return {
+    total,
+    done,
+    asrDone,
+    decDone,
+    cutDone,
+    outDone,
+    rawTotal,
+    outTotal,
+    trimmedTotal,
+    trimPct,
+    totalCuts,
+    spliceCuts,
+    pauseCuts,
+    keptUnits,
+    droppedUnits,
+    topReasons,
+  }
+})
+
+const pipelineStages = computed(() => {
+  const st = batchStats.value
+  const total = st.total || 0
+  const vs = snap.value?.videos ?? []
+  const msg = snap.value?.batch.message || ''
+  const sents = snap.value?.script.sentences.length || 0
+
+  const stageState = (doneCount: number, isWorking: boolean): 'done' | 'active' | 'pending' => {
+    if (total > 0 && doneCount >= total) return 'done'
+    if (busy.value && (isWorking || doneCount > 0)) return 'active'
+    if (doneCount > 0) return 'active'
+    return 'pending'
+  }
+
+  const inPhaseA = vs.some((v) => v.status === 'working' && ['读取视频', '提取音频', '语音转文字'].includes(v.stage))
+  const inDecide = vs.some((v) => v.status === 'working' && v.stage === 'AI 判断剪辑点') || msg.includes('判断剪辑点')
+  const inPlan = msg.includes('统计节奏')
+  const inRender = vs.some((v) => v.status === 'working' && ['排队导出', '导出成片'].includes(v.stage)) || msg.includes('导出成片')
+
+  return [
+    { no: '01', mode: '并行', title: '豆包语音转写', state: stageState(st.asrDone, inPhaseA), progress: `${st.asrDone}/${total}` },
+    { no: '02', mode: '整批', title: '还原标准稿', state: sents > 0 ? 'done' : busy.value && msg.includes('整理稿子') ? 'active' : 'pending', progress: sents > 0 ? `${sents}句` : '—' },
+    { no: '03', mode: '并行', title: 'AI 去留判断', state: stageState(st.decDone, inDecide), progress: `${st.decDone}/${total}` },
+    { no: '04', mode: '整批', title: '停顿基准算刀', state: stageState(st.cutDone, inPlan), progress: `${st.cutDone}/${total}` },
+    { no: '05', mode: '导出', title: '渲染成片 MP4', state: stageState(st.outDone, inRender), progress: `${st.outDone}/${total}` },
+  ]
+})
+
+function videoStepNodes(v: VideoView) {
+  const s1 = v.has_asr ? 'done' : v.status === 'working' && ['读取视频', '提取音频', '语音转文字'].includes(v.stage) ? 'active' : 'pending'
+  const s2 = v.has_decision ? 'done' : v.status === 'working' && v.stage === 'AI 判断剪辑点' ? 'active' : 'pending'
+  const s3 = v.has_cutlist ? 'done' : v.status === 'working' && v.stage === '等待整批分析' ? 'active' : 'pending'
+  const s4 = v.has_output && !v.stale ? 'done' : v.status === 'working' && ['排队导出', '导出成片'].includes(v.stage) ? 'active' : 'pending'
+  return [
+    { label: '转写', state: s1 },
+    { label: '决策', state: s2 },
+    { label: '算刀', state: s3 },
+    { label: '成片', state: s4 },
+  ]
+}
+
+interface VideoBladeCard {
+  index: number
+  cutStart: number
+  cutEnd: number
+  cutDur: number
+  kind: string
+  pauseBefore: number | null
+  pauseAfter: number | null
+  norm: number | null
+  leftPct: number
+  widthPct: number
+}
+
+function buildVideoTrack(v: VideoView) {
+  const raw = v.raw_duration || 0
+  const spans: Span[] = v.spans || []
+  const pauses: Pause[] = v.pauses || []
+  if (!raw || !spans.length) {
+    return { keptBlocks: [], cutBlocks: [], headPct: 0, tailPct: 0, tailLeftPct: 100 }
+  }
+
+  const pauseMap = new Map<string, Pause>()
+  for (const p of pauses) {
+    pauseMap.set(`${p.unit_before}:${p.unit_after}`, p)
+  }
+
+  const keptBlocks = spans.map((sp, i) => ({
+    index: i + 1,
+    start: sp.start,
+    end: sp.end,
+    dur: +(sp.end - sp.start).toFixed(2),
+    leftPct: (sp.start / raw) * 100,
+    widthPct: Math.max(0.4, ((sp.end - sp.start) / raw) * 100),
+  }))
+
+  const cutBlocks: VideoBladeCard[] = []
+  for (let i = 0; i < spans.length - 1; i++) {
+    const cur = spans[i]
+    const nxt = spans[i + 1]
+    const p = pauseMap.get(`${cur.unit_to}:${nxt.unit_from}`) ?? pauses[i]
+    const cutStart = cur.end
+    const cutEnd = nxt.start
+    const cutDur = Math.max(0, +(cutEnd - cutStart).toFixed(2))
+    cutBlocks.push({
+      index: i + 1,
+      cutStart,
+      cutEnd,
+      cutDur,
+      kind: p?.kind || '接缝',
+      pauseBefore: p?.before ?? null,
+      pauseAfter: p?.after ?? null,
+      norm: p?.norm != null ? +p.norm.toFixed(2) : null,
+      leftPct: (cutStart / raw) * 100,
+      widthPct: Math.max(0.65, ((cutEnd - cutStart) / raw) * 100),
+    })
+  }
+
+  const headPct = Math.max(0, (spans[0].start / raw) * 100)
+  const lastEnd = spans[spans.length - 1].end
+  const tailLeftPct = (lastEnd / raw) * 100
+  const tailPct = Math.max(0, ((raw - lastEnd) / raw) * 100)
+
+  return { keptBlocks, cutBlocks, headPct, tailPct, tailLeftPct }
+}
+
+function videoTrimPct(v: VideoView): number {
+  if (!v.raw_duration || !v.out_duration) return 0
+  return Math.max(0, Math.round(((v.raw_duration - v.out_duration) / v.raw_duration) * 100))
+}
+
+const maxPauseNorm = computed(() => {
+  if (!overview.value) return 1.5
+  const vals = overview.value.pause_after.filter((x): x is number => x != null)
+  return Math.max(1.5, ...vals)
+})
+
 function apply(s: Snapshot) {
   snap.value = s
   if (!scriptDirty.value) scriptDraft.value = s.batch.script_text
+  // 若尚未产生任何剪辑结果，自动展开上传区便于导入视频
+  if (!s.videos.some((v) => v.has_cutlist)) {
+    showImportDrawer.value = true
+  }
 }
 
 function connect() {
@@ -36,7 +218,6 @@ function connect() {
   source.addEventListener('gone', () => router.replace('/'))
 }
 
-// 结果变化（处理结束、某条重新导出完）时刷新总览表
 const overviewKey = computed(() =>
   snap.value ? snap.value.videos.map((v) => `${v.id}:${v.has_cutlist}:${v.cuts}:${v.out_duration}`).join('|') : '',
 )
@@ -111,138 +292,354 @@ onBeforeUnmount(() => source?.close())
 
 <template>
   <template v-if="snap">
-    <div class="head">
-      <div class="title">
-        <NButton quaternary size="small" @click="router.push('/')">← 全部批次</NButton>
-        <h1>{{ snap.batch.name }}</h1>
-        <NTag :type="STATUS_TYPE[snap.batch.status]" :bordered="false">
-          {{ STATUS_TEXT[snap.batch.status] ?? snap.batch.status }}
-        </NTag>
-        <span class="muted">{{ snap.batch.message }}</span>
+    <!-- 顶部操作栏 -->
+    <header class="page-head">
+      <div class="head-left">
+        <button type="button" class="back-btn" @click="router.push('/')">← 全部批次</button>
+        <div class="title-row">
+          <h1>{{ snap.batch.name }}</h1>
+          <span class="status-pill">
+            <i
+              class="status-dot"
+              :class="{
+                done: snap.batch.status === 'done',
+                run: snap.batch.status === 'running',
+                err: snap.batch.status === 'error',
+              }"
+            />
+            {{ STATUS_TEXT[snap.batch.status] ?? snap.batch.status }}
+          </span>
+          <span v-if="snap.batch.message" class="head-msg">{{ snap.batch.message }}</span>
+        </div>
       </div>
-      <NSpace>
-        <NButton v-if="hasOutputs" tag="a" :href="`/api/batches/${id}/download`" :disabled="busy">全部下载</NButton>
+
+      <NSpace align="center">
+        <NButton v-if="hasOutputs" type="primary" tag="a" :href="`/api/batches/${id}/download`" :disabled="busy">
+          全部下载 (.zip)
+        </NButton>
         <NPopconfirm @positive-click="clean">
           <template #trigger><NButton :disabled="busy">清理中间文件</NButton></template>
           删掉原片副本、音频和预览小样，只留成片。清理后这一批不能再调整或重新导出。
         </NPopconfirm>
         <NPopconfirm @positive-click="removeBatch">
-          <template #trigger><NButton type="error" ghost :disabled="busy">删除批次</NButton></template>
+          <template #trigger><NButton quaternary type="error" :disabled="busy">删除批次</NButton></template>
           删除这个批次的全部文件？
         </NPopconfirm>
       </NSpace>
-    </div>
+    </header>
 
     <NAlert v-if="snap.batch.status === 'error'" type="error" class="block" :title="snap.batch.message" />
 
-    <NCard size="small" class="block" title="① 视频和稿子">
-      <div
-        class="drop"
-        :class="{ over: dragOver, disabled: busy }"
-        @dragover.prevent="dragOver = true"
-        @dragleave="dragOver = false"
-        @drop.prevent="onDrop"
-      >
-        <div>把这一批的视频拖到这里，或</div>
-        <label class="pick">
-          选择文件
-          <input type="file" multiple accept=".mov,.mp4,.m4v,video/*" :disabled="busy"
-                 @change="addFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
-        </label>
-        <div class="muted">支持 mov / mp4，一批只放同一篇稿子</div>
-      </div>
-      <div v-for="u in uploads" :key="u.name" class="uploading">
-        <span>{{ u.name }}</span>
-        <span v-if="u.error" class="err">{{ u.error }}</span>
-        <NProgress v-else type="line" :percentage="Math.round(u.progress * 100)" :height="6" style="width: 240px" />
-      </div>
-
-      <div class="script">
-        <div class="label">
-          稿子
-          <span class="muted">（可不填。不填时系统会综合这批学生的朗读自动还原）</span>
+    <!-- 一体化批次概览与协同流水线主卡（收敛为一个完整面板，减少碎卡堆叠） -->
+    <section class="studio-card master-panel block">
+      <!-- 第一层：核心数据指标横栏 -->
+      <div class="kpi-row">
+        <div class="kpi-cell">
+          <div class="kpi-label">批次进度</div>
+          <div class="kpi-num">{{ batchStats.done }} <span class="kpi-denom">/ {{ batchStats.total }} 条</span></div>
+          <div class="kpi-sub">
+            <template v-if="batchStats.total && batchStats.done === batchStats.total">已全部完成分析与导出</template>
+            <template v-else-if="busy">正在协同处理中…</template>
+            <template v-else>等待处理</template>
+          </div>
         </div>
-        <NInput
-          v-model:value="scriptDraft"
-          type="textarea"
-          :autosize="{ minRows: 2, maxRows: 8 }"
-          :disabled="busy"
-          placeholder="把这一批的稿子贴在这里"
-          @update:value="scriptDirty = true"
-        />
+
+        <div class="kpi-cell">
+          <div class="kpi-label">时长精简</div>
+          <div class="kpi-num">
+            <template v-if="batchStats.outTotal > 0">-{{ batchStats.trimPct }}%</template>
+            <template v-else>—</template>
+          </div>
+          <div class="kpi-sub" v-if="batchStats.rawTotal > 0">
+            {{ fmt.dur(batchStats.rawTotal) }} → {{ fmt.dur(batchStats.outTotal || 0) }}
+            <template v-if="batchStats.trimmedTotal > 0"> · 省 {{ fmt.dur(batchStats.trimmedTotal) }}</template>
+          </div>
+          <div class="kpi-sub" v-else>分析完成后显示省时对比</div>
+        </div>
+
+        <div class="kpi-cell">
+          <div class="kpi-label">精准下刀</div>
+          <div class="kpi-num">{{ batchStats.totalCuts }} <span class="kpi-denom">刀</span></div>
+          <div class="kpi-sub">内容接缝 {{ batchStats.spliceCuts }} · 停顿收紧 {{ batchStats.pauseCuts }}</div>
+        </div>
+
+        <div class="kpi-cell">
+          <div class="kpi-label">AI 片段筛选</div>
+          <div class="kpi-num">
+            {{ batchStats.keptUnits }} <span class="kpi-denom">留 / {{ batchStats.droppedUnits }} 剪</span>
+          </div>
+          <div class="kpi-sub" v-if="batchStats.topReasons.length">
+            {{ batchStats.topReasons.slice(0, 3).map(([r, c]) => `${r} ${c}`).join(' · ') }}
+          </div>
+          <div class="kpi-sub" v-else>完成逐段决策后展示分类占比</div>
+        </div>
       </div>
 
-      <NSpace class="actions" align="center">
-        <NButton type="primary" :disabled="busy || uploading || !snap.videos.length" :loading="busy" @click="start(false)">
-          {{ busy ? '处理中…' : hasResults ? '继续处理（新加的视频 / 改过的稿子）' : '开始分析并剪辑' }}
-        </NButton>
-        <NPopconfirm v-if="hasResults" @positive-click="start(true)">
-          <template #trigger><NButton :disabled="busy">让 AI 全部重新判断</NButton></template>
-          会丢掉这一批里你手动调整过的保留/剪掉，重新判断每一条。语音转文字的结果会复用。
-        </NPopconfirm>
-        <span v-if="scriptDirty" class="muted">稿子有改动，开始时会自动保存</span>
-      </NSpace>
-    </NCard>
+      <!-- 第二层：五阶段协同流水线 & 快捷操作栏 -->
+      <div class="pipe-bar">
+        <div class="stepper">
+          <div v-for="st in pipelineStages" :key="st.no" class="step-item" :class="st.state">
+            <span class="step-check" :class="st.state">
+              <template v-if="st.state === 'done'">✓</template>
+              <template v-else>{{ st.no }}</template>
+            </span>
+            <div class="step-info">
+              <div class="step-title">{{ st.title }}</div>
+              <div class="step-meta">{{ st.mode }} · {{ st.progress }}</div>
+            </div>
+          </div>
+        </div>
 
-    <NCard size="small" class="block" :title="`② 视频（${snap.videos.length} 条）`">
-      <NEmpty v-if="!snap.videos.length" description="还没有上传视频" />
-      <table v-else class="videos">
-        <thead>
-          <tr><th>文件</th><th>进度</th><th>原片</th><th>成片</th><th>刀数</th><th></th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="v in snap.videos" :key="v.id">
-            <td class="fname">{{ v.filename }}</td>
-            <td class="stage">
-              <template v-if="v.status === 'working'">
-                <span>{{ v.stage }}</span>
-                <NProgress v-if="v.stage === '导出成片'" type="line" :percentage="Math.round(v.progress * 100)" :height="6" />
-              </template>
+        <div class="pipe-actions">
+          <NButton v-if="analysed" size="small" quaternary @click="showScriptPreview = !showScriptPreview">
+            {{ showScriptPreview ? '收起标准稿' : `标准稿 (${snap.script.sentences.length}句)` }}
+          </NButton>
+          <NButton size="small" quaternary @click="showImportDrawer = !showImportDrawer">
+            {{ showImportDrawer ? '收起导入' : '导入 / 改稿' }}
+          </NButton>
+          <NButton size="small" type="primary" :disabled="busy || uploading || !snap.videos.length" :loading="busy" @click="start(false)">
+            {{ busy ? '处理中…' : hasResults ? '继续处理' : '开始剪辑' }}
+          </NButton>
+          <NPopconfirm v-if="hasResults" @positive-click="start(true)">
+            <template #trigger><NButton size="small" :disabled="busy">AI 重判</NButton></template>
+            会丢掉这一批里你手动调整过的保留/剪掉，重新判断每一条。语音转文字的结果会复用。
+          </NPopconfirm>
+        </div>
+      </div>
+
+      <!-- 展开区 A：还原后的标准稿 -->
+      <div v-if="showScriptPreview && analysed" class="drawer-box">
+        <div class="drawer-head">
+          <span>{{ snap.script.source === 'provided' ? '用户提供标准稿' : 'AI 综合全班朗读还原的标准稿' }}</span>
+          <span class="muted">共 {{ snap.script.sentences.length }} 句</span>
+        </div>
+        <div class="sp-list">
+          <span v-for="(s, i) in snap.script.sentences" :key="i" class="sp-item">
+            <em>{{ i + 1 }}</em>{{ s }}
+          </span>
+        </div>
+      </div>
+
+      <!-- 展开区 B：上传视频与稿件设定 -->
+      <div v-if="showImportDrawer" class="drawer-box">
+        <div class="upload-grid">
+          <div>
+            <div
+              class="drop"
+              :class="{ over: dragOver, disabled: busy }"
+              @dragover.prevent="dragOver = true"
+              @dragleave="dragOver = false"
+              @drop.prevent="onDrop"
+            >
+              <div>将同一篇稿子的视频拖入此处，或</div>
+              <label class="pick">
+                选择本地文件
+                <input type="file" multiple accept=".mov,.mp4,.m4v,video/*" :disabled="busy"
+                       @change="addFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
+              </label>
+              <div class="drop-hint">支持 .mov / .mp4 / .m4v</div>
+            </div>
+            <div v-for="u in uploads" :key="u.name" class="uploading">
+              <span>{{ u.name }}</span>
+              <span v-if="u.error" class="err">{{ u.error }}</span>
+              <NProgress v-else type="line" :percentage="Math.round(u.progress * 100)" :height="4" style="width: 220px" />
+            </div>
+          </div>
+
+          <div>
+            <div class="field-label">稿子原文 <span class="opt">可选 · 留空则由全班朗读自动还原</span></div>
+            <NInput
+              v-model:value="scriptDraft"
+              type="textarea"
+              :autosize="{ minRows: 4, maxRows: 7 }"
+              :disabled="busy"
+              placeholder="把这一批的稿子贴在这里"
+              @update:value="scriptDirty = true"
+            />
+            <div v-if="scriptDirty" class="dirty-tip">稿子有改动，点击「开始 / 继续处理」时自动保存</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 专业音轨列表视图（Studio Track List）：单张大白卡内部按三栏整洁排布，横纵时间轴对齐对比 -->
+    <section class="studio-card tracks-panel block">
+      <div class="tracks-head">
+        <div class="th-left">
+          <h2>剪辑轨道与刀口分布</h2>
+          <span class="th-count">{{ snap.videos.length }} 条视频</span>
+        </div>
+        <div class="th-legend">
+          <span><i class="lg keep" />保留语音</span>
+          <span><i class="lg cut" />内容切口</span>
+          <span><i class="lg pause" />停顿收紧</span>
+          <span><i class="lg trim" />首尾修剪</span>
+        </div>
+      </div>
+
+      <div v-if="!snap.videos.length" class="empty-box">
+        <NEmpty description="还没有上传视频，请点击上方「导入 / 改稿」拖入视频" />
+      </div>
+
+      <div v-else class="track-table">
+        <div v-for="(v, vIdx) in snap.videos" :key="v.id" class="t-row">
+          <!-- 左栏：序号 + 文件名 + 时长精简 + 刀数 -->
+          <div class="t-info">
+            <div class="ti-top">
+              <span class="ti-idx">{{ String(vIdx + 1).padStart(2, '0') }}</span>
+              <span class="ti-name">{{ v.filename }}</span>
+              <span v-if="v.status === 'working'" class="ti-state working">{{ v.stage }}</span>
               <NTooltip v-else-if="v.status === 'error'">
-                <template #trigger><NTag type="error" size="small" :bordered="false">失败</NTag></template>
+                <template #trigger><span class="ti-state err">失败</span></template>
                 {{ v.message }}
               </NTooltip>
-              <template v-else>
-                <NTag v-if="v.status === 'done'" type="success" size="small" :bordered="false">完成</NTag>
-                <span v-else class="muted">{{ v.stage }}</span>
-                <NTag v-if="v.stale" type="warning" size="small" :bordered="false" style="margin-left: 6px">
-                  已调整，待重新导出
-                </NTag>
-              </template>
-            </td>
-            <td>{{ fmt.dur(v.raw_duration) }}</td>
-            <td>{{ fmt.dur(v.out_duration) }}</td>
-            <td>{{ v.cuts ?? '—' }}</td>
-            <td class="ops">
-              <NButton v-if="v.has_cutlist" size="small" type="primary" ghost @click="router.push(`/video/${v.id}`)">
-                查看 / 调整
-              </NButton>
-              <NButton v-if="v.has_output" size="small" @click="playing = v">播放成片</NButton>
-              <NButton v-if="v.has_output" size="small" tag="a" :href="`/api/videos/${v.id}/output?download=1`">下载</NButton>
-              <NPopconfirm v-if="!busy" @positive-click="removeVideo(v)">
-                <template #trigger><NButton size="small" quaternary type="error">移除</NButton></template>
-                从这一批里移除 {{ v.filename }}？
-              </NPopconfirm>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </NCard>
+              <span v-else-if="v.status !== 'done'" class="ti-state idle">{{ v.stage }}</span>
+              <span v-if="v.stale" class="ti-state warn">待重导出</span>
+            </div>
 
-    <NCard v-if="overview && analysed" size="small" class="block" title="③ 整批总览：每一句，每个学生读得怎么样">
-      <div class="muted legend">
-        稿子来源：{{ overview.source === 'provided' ? '你提供的' : '系统综合这批学生的朗读还原的' }}。
-        <span class="chip ok">一遍过</span>
-        <span class="chip redo">重读过（数字 = 剪掉了几遍，“师” = 有老师提示）</span>
-        <span class="chip miss">成片里没读到这句</span>
-        鼠标停在格子上可以看剪掉的内容。
+            <div class="ti-meta" v-if="v.raw_duration">
+              <span>{{ fmt.dur(v.raw_duration) }}</span>
+              <template v-if="v.out_duration != null">
+                <span>→</span>
+                <strong>{{ fmt.dur(v.out_duration) }}</strong>
+                <span v-if="videoTrimPct(v) > 0" class="ti-save">-{{ videoTrimPct(v) }}%</span>
+              </template>
+              <span class="ti-sep">·</span>
+              <span class="ti-cuts" :class="{ zero: !v.cuts }">
+                {{ v.cuts ? `${v.cuts} 刀` : '无切口' }}
+              </span>
+            </div>
+
+            <div v-if="v.status !== 'done'" class="mini-steps">
+              <span v-for="node in videoStepNodes(v)" :key="node.label" class="mini-step" :class="node.state">
+                <i class="m-dot" />{{ node.label }}
+              </span>
+            </div>
+
+            <div v-if="v.status === 'working' && v.stage === '导出成片'" class="render-bar">
+              <NProgress type="line" :percentage="Math.round(v.progress * 100)" :height="3" />
+            </div>
+          </div>
+
+          <!-- 中栏：深钛灰极简时间轴 + 刀口胶囊 -->
+          <div class="t-timeline">
+            <template v-if="v.has_cutlist && v.raw_duration">
+              <div class="tl-box">
+                <div class="tl-ruler">
+                  <span>0:00</span>
+                  <span>{{ fmt.clock(v.raw_duration * 0.5) }}</span>
+                  <span>{{ fmt.clock(v.raw_duration) }}</span>
+                </div>
+                <div class="track-bar">
+                  <div
+                    v-if="buildVideoTrack(v).headPct > 0.2"
+                    class="seg seg-trim"
+                    :style="{ left: '0%', width: buildVideoTrack(v).headPct + '%' }"
+                    title="片头空白修剪"
+                  />
+
+                  <NTooltip v-for="kb in buildVideoTrack(v).keptBlocks" :key="'k' + kb.index" placement="top">
+                    <template #trigger>
+                      <div
+                        class="seg seg-keep"
+                        :style="{ left: kb.leftPct + '%', width: kb.widthPct + '%' }"
+                        @click="router.push(`/video/${v.id}`)"
+                      />
+                    </template>
+                    保留段 #{{ kb.index }} · {{ fmt.clock(kb.start) }} – {{ fmt.clock(kb.end) }}（{{ kb.dur }}s）
+                  </NTooltip>
+
+                  <NTooltip v-for="cb in buildVideoTrack(v).cutBlocks" :key="'c' + cb.index" placement="top">
+                    <template #trigger>
+                      <div
+                        class="seg seg-cut"
+                        :class="{ pause: cb.kind === '收紧停顿' }"
+                        :style="{ left: cb.leftPct + '%', width: cb.widthPct + '%' }"
+                        @click="router.push({ path: `/video/${v.id}`, query: { blade: String(cb.index) } })"
+                      >
+                        <span class="blade-pin" :class="{ pause: cb.kind === '收紧停顿' }">{{ cb.index }}</span>
+                      </div>
+                    </template>
+                    <div>
+                      <strong>第 {{ cb.index }} 刀（{{ cb.kind }}）</strong><br />
+                      {{ fmt.clock(cb.cutStart) }} → {{ fmt.clock(cb.cutEnd) }}（减 {{ cb.cutDur }}s）
+                      <template v-if="cb.kind === '收紧停顿' && cb.pauseBefore != null">
+                        <br />停顿 {{ cb.pauseBefore }}s → {{ cb.pauseAfter }}s
+                      </template>
+                    </div>
+                  </NTooltip>
+
+                  <div
+                    v-if="buildVideoTrack(v).tailPct > 0.2"
+                    class="seg seg-trim"
+                    :style="{ left: buildVideoTrack(v).tailLeftPct + '%', width: buildVideoTrack(v).tailPct + '%' }"
+                    title="片尾空白修剪"
+                  />
+                </div>
+              </div>
+
+              <div v-if="buildVideoTrack(v).cutBlocks.length" class="blade-foot">
+                <button
+                  v-for="cb in buildVideoTrack(v).cutBlocks"
+                  :key="'bp' + cb.index"
+                  type="button"
+                  class="blade-chip"
+                  @click="router.push({ path: `/video/${v.id}`, query: { blade: String(cb.index) } })"
+                >
+                  <i class="bc-dot" :class="{ pause: cb.kind === '收紧停顿' }" />
+                  <span class="bc-idx">第{{ cb.index }}刀</span>
+                  <span class="bc-time">{{ fmt.clock(cb.cutStart) }}–{{ fmt.clock(cb.cutEnd) }}</span>
+                  <span class="bc-detail">
+                    <template v-if="cb.kind === '收紧停顿'">停顿{{ cb.pauseBefore ?? '?' }}s→{{ cb.pauseAfter ?? '?' }}s</template>
+                    <template v-else>-{{ cb.cutDur }}s</template>
+                  </span>
+                </button>
+                <span class="v-reasons-inline" v-if="Object.keys(v.decision_summary?.reasons || {}).length">
+                  {{ Object.entries(v.decision_summary.reasons).map(([r, c]) => `${r} ${c}`).join(' · ') }}
+                </span>
+              </div>
+            </template>
+            <div v-else class="tl-empty">等待分析生成时间轴…</div>
+          </div>
+
+          <!-- 右栏：克制操作区 -->
+          <div class="t-ops">
+            <NButton v-if="v.has_cutlist" size="small" type="primary" @click="router.push(`/video/${v.id}`)">
+              精修
+            </NButton>
+            <NButton v-if="v.has_output" size="small" quaternary @click="playing = v">播放</NButton>
+            <NButton v-if="v.has_output" size="small" quaternary tag="a" :href="`/api/videos/${v.id}/output?download=1`">下载</NButton>
+            <NPopconfirm v-if="!busy" @positive-click="removeVideo(v)">
+              <template #trigger><NButton size="small" quaternary>移除</NButton></template>
+              从这一批里移除 {{ v.filename }}？
+            </NPopconfirm>
+          </div>
+        </div>
       </div>
+    </section>
+
+    <!-- 全班协同总览矩阵：无绿极简横线表 -->
+    <section v-if="overview && analysed" class="studio-card matrix-card block">
+      <div class="tracks-head">
+        <div>
+          <h2>全班协同朗读与停顿基准</h2>
+          <span class="th-sub">
+            {{ overview.source === 'provided' ? '用户提供标准稿' : 'AI 综合全班还原' }} · 悬停单元格查看保留与剪除原话
+          </span>
+        </div>
+        <div class="th-legend">
+          <span><i class="ml-dot ok" />一遍过</span>
+          <span><i class="ml-dot redo" />重读 / 师=老师提示</span>
+          <span><i class="ml-dot miss" />漏读</span>
+        </div>
+      </div>
+
       <div class="scroll">
         <table class="overview">
           <thead>
             <tr>
-              <th class="sent">稿子</th>
-              <th class="pause">句后停顿<br /><span class="muted">全班正常</span></th>
+              <th class="sent">标准稿句段</th>
+              <th class="pause">全班停顿基准</th>
               <th v-for="c in overview.videos" :key="c.video_id">
                 <a @click="router.push(`/video/${c.video_id}`)">{{ c.filename.replace(/\.[^.]+$/, '') }}</a>
               </th>
@@ -250,65 +647,266 @@ onBeforeUnmount(() => source?.close())
           </thead>
           <tbody>
             <tr v-for="(s, i) in overview.sentences" :key="i">
-              <td class="sent">{{ i + 1 }}. {{ s }}</td>
-              <td class="pause">{{ overview.pause_after[i] == null ? '—' : overview.pause_after[i]!.toFixed(1) + '秒' }}</td>
-              <td v-for="c in overview.videos" :key="c.video_id" :class="cellClass(c.rows[i].status)">
+              <td class="sent"><span class="sent-no">{{ i + 1 }}</span>{{ s }}</td>
+              <td class="pause">
+                <div v-if="overview.pause_after[i] != null" class="pause-bar-cell">
+                  <div class="pause-bar-bg">
+                    <div
+                      class="pause-bar-fill"
+                      :style="{ width: Math.min(100, (overview.pause_after[i]! / maxPauseNorm) * 100) + '%' }"
+                    />
+                  </div>
+                  <span class="pause-val">{{ overview.pause_after[i]!.toFixed(2) }}s</span>
+                </div>
+                <span v-else class="muted">—</span>
+              </td>
+              <td v-for="c in overview.videos" :key="c.video_id">
                 <NTooltip :disabled="!c.rows[i].dropped.length && !c.rows[i].kept" placement="top" style="max-width: 420px">
                   <template #trigger>
-                    <span class="cell">
+                    <span class="m-badge" :class="cellClass(c.rows[i].status)" @click="router.push(`/video/${c.video_id}`)">
                       <template v-if="c.rows[i].status === '一遍过'">✓</template>
                       <template v-else-if="c.rows[i].status === '漏读'">漏</template>
                       <template v-else>{{ c.rows[i].redo || '' }}{{ c.rows[i].teacher ? '师' : '' }}</template>
                     </span>
                   </template>
-                  <div v-if="c.rows[i].kept">保留：{{ c.rows[i].kept }}</div>
-                  <div v-if="c.rows[i].dropped.length">剪掉：{{ c.rows[i].dropped.join(' / ') }}</div>
+                  <div v-if="c.rows[i].kept"><strong>保留：</strong>{{ c.rows[i].kept }}</div>
+                  <div v-if="c.rows[i].dropped.length"><strong>剪掉：</strong>{{ c.rows[i].dropped.join(' / ') }}</div>
                 </NTooltip>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
-    </NCard>
+    </section>
 
-    <NModal :show="!!playing" preset="card" :title="playing?.filename" style="width: 760px" @update:show="playing = null">
+    <NModal :show="!!playing" preset="card" :title="playing?.filename" style="width: 780px" @update:show="playing = null">
       <video v-if="playing" :src="`/api/videos/${playing.id}/output?t=${playing.out_duration}`" controls autoplay class="player" />
     </NModal>
   </template>
 </template>
 
 <style scoped>
-.head {
+.block {
+  margin-bottom: 18px;
+}
+
+/* 顶部导航头 */
+.page-head {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-end;
   gap: 16px;
-  margin-bottom: 16px;
   flex-wrap: wrap;
+  margin-bottom: 16px;
 }
-.title {
+.back-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 13px;
+  color: #52525b;
+  cursor: pointer;
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+.back-btn:hover {
+  color: #18181b;
+}
+.title-row {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
 h1 {
-  font-size: 20px;
   margin: 0;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #18181b;
+  line-height: 1.2;
 }
-.block {
-  margin-bottom: 16px;
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #3f3f46;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  padding: 3px 10px;
+  border-radius: 999px;
+}
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #a1a1aa;
+}
+.status-dot.done {
+  background: #18181b;
+}
+.status-dot.run {
+  background: #3b82f6;
+}
+.status-dot.err {
+  background: #e11d48;
+}
+.head-msg {
+  font-size: 13px;
+  color: #71717a;
+}
+
+/* 一体化概览面板 */
+.master-panel {
+  overflow: hidden;
+}
+.kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.kpi-cell {
+  padding: 18px 22px;
+  border-right: 1px solid #f0f0f3;
+}
+.kpi-cell:last-child {
+  border-right: none;
+}
+.kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #71717a;
+  margin-bottom: 6px;
+}
+.kpi-num {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: #18181b;
+  line-height: 1.1;
+}
+.kpi-denom {
+  font-size: 13px;
+  font-weight: 500;
+  color: #71717a;
+}
+.kpi-sub {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #71717a;
+}
+
+/* 流水线横条 */
+.pipe-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 13px 22px;
+  border-top: 1px solid #f0f0f3;
+  background: #fafafa;
+}
+.stepper {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+.step-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.step-check {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #e4e4e7;
+  color: #71717a;
+}
+.step-check.done {
+  background: #18181b;
+  color: #ffffff;
+}
+.step-check.active {
+  background: #3b82f6;
+  color: #ffffff;
+}
+.step-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #18181b;
+  line-height: 1.2;
+}
+.step-meta {
+  font-size: 11px;
+  color: #71717a;
+}
+.pipe-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drawer-box {
+  padding: 16px 22px;
+  border-top: 1px solid #f0f0f3;
+  background: #ffffff;
+}
+.drawer-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: #18181b;
+  margin-bottom: 10px;
+}
+.sp-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sp-item {
+  font-size: 12px;
+  background: #f4f4f5;
+  border-radius: 8px;
+  padding: 5px 10px;
+  color: #18181b;
+}
+.sp-item em {
+  font-style: normal;
+  font-weight: 600;
+  color: #71717a;
+  margin-right: 6px;
+}
+
+.upload-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
 }
 .drop {
-  border: 2px dashed #d0d5dd;
-  border-radius: 8px;
-  padding: 22px;
+  border: 1.5px dashed #d4d4d8;
+  border-radius: 12px;
+  padding: 20px 16px;
   text-align: center;
-  line-height: 2;
+  line-height: 1.9;
+  font-size: 13px;
+  color: #3f3f46;
+  background: #f4f4f5;
   transition: 0.15s;
 }
 .drop.over {
-  border-color: #18a058;
-  background: #f0faf4;
+  border-color: #18181b;
+  background: #ededf0;
 }
 .drop.disabled {
   opacity: 0.5;
@@ -316,119 +914,504 @@ h1 {
 }
 .pick {
   display: inline-block;
-  padding: 2px 14px;
-  border: 1px solid #18a058;
-  color: #18a058;
-  border-radius: 4px;
+  margin-top: 4px;
+  padding: 3px 14px;
+  background: #18181b;
+  color: #ffffff;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 .pick input {
   display: none;
+}
+.drop-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #71717a;
 }
 .uploading {
   display: flex;
   align-items: center;
   gap: 12px;
   margin-top: 8px;
-  font-size: 13px;
+  font-size: 12px;
 }
 .err {
-  color: #d03050;
+  color: #e11d48;
 }
-.script {
-  margin-top: 16px;
-}
-.label {
+.field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #3f3f46;
   margin-bottom: 6px;
-  font-weight: 600;
 }
-.label .muted {
+.opt {
+  color: #71717a;
   font-weight: 400;
 }
-.actions {
-  margin-top: 14px;
+.dirty-tip {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #d97706;
 }
-table {
-  width: 100%;
-  border-collapse: collapse;
+
+/* 专业音轨列表 */
+.tracks-panel,
+.matrix-card {
+  padding: 18px 22px;
 }
-.videos th,
-.videos td {
-  text-align: left;
-  padding: 9px 8px;
-  border-bottom: 1px solid #eef0f3;
+.tracks-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.th-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: #18181b;
+}
+.th-count,
+.th-sub {
+  font-size: 12px;
+  color: #71717a;
+}
+.th-sub {
+  margin-left: 10px;
+}
+.th-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: #71717a;
+  flex-wrap: wrap;
+}
+.th-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lg {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.lg.keep {
+  background: #27272a;
+}
+.lg.cut {
+  background: rgba(225, 29, 72, 0.24);
+  border: 1px solid #e11d48;
+}
+.lg.pause {
+  background: rgba(217, 119, 6, 0.25);
+  border: 1px solid #d97706;
+}
+.lg.trim {
+  background: #d4d4d8;
+}
+.empty-box {
+  padding: 44px 0;
+}
+
+.track-table {
+  display: flex;
+  flex-direction: column;
+}
+.t-row {
+  display: grid;
+  grid-template-columns: 235px minmax(0, 1fr) 210px;
+  gap: 20px;
+  align-items: center;
+  padding: 16px 6px;
+  border-top: 1px solid #f2f2f5;
+}
+.t-row:hover {
+  background: #fafafa;
+}
+.t-info {
+  min-width: 0;
+}
+.ti-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ti-idx {
+  font-size: 11px;
+  font-weight: 600;
+  color: #a1a1aa;
+}
+.ti-name {
   font-size: 14px;
+  font-weight: 600;
+  color: #18181b;
 }
-.videos th {
-  color: #8a8f99;
+.ti-state {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
   font-weight: 500;
-  font-size: 13px;
 }
-.fname {
+.ti-state.working {
+  background: rgba(59, 130, 246, 0.1);
+  color: #2563eb;
+}
+.ti-state.err {
+  background: rgba(225, 29, 72, 0.1);
+  color: #e11d48;
+}
+.ti-state.warn {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+.ti-state.idle {
+  background: #f4f4f5;
+  color: #71717a;
+}
+
+.ti-meta {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #71717a;
+}
+.ti-meta strong {
+  color: #18181b;
+}
+.ti-save {
+  font-size: 11px;
+  color: #18181b;
+  background: #f4f4f5;
+  padding: 0 5px;
+  border-radius: 4px;
   font-weight: 600;
 }
-.stage {
-  min-width: 190px;
+.ti-sep {
+  color: #d4d4d8;
 }
-.ops {
-  text-align: right;
-  white-space: nowrap;
+.ti-cuts {
+  font-weight: 600;
+  color: #18181b;
 }
-.ops > * {
-  margin-left: 6px;
+.ti-cuts.zero {
+  font-weight: 400;
+  color: #a1a1aa;
 }
-.legend {
-  margin-bottom: 10px;
-  font-size: 13px;
-  line-height: 2;
+
+.mini-steps {
+  margin-top: 6px;
+  display: flex;
+  gap: 7px;
+  font-size: 11px;
+  color: #a1a1aa;
 }
-.chip {
-  padding: 1px 8px;
+.mini-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.m-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #d4d4d8;
+}
+.mini-step.done {
+  color: #3f3f46;
+}
+.mini-step.done .m-dot {
+  background: #18181b;
+}
+.mini-step.active {
+  color: #2563eb;
+  font-weight: 600;
+}
+.mini-step.active .m-dot {
+  background: #2563eb;
+}
+.render-bar {
+  margin-top: 6px;
+}
+
+/* 中栏：深钛灰时间轴 */
+.t-timeline {
+  min-width: 0;
+}
+.tl-box {
+  padding-top: 12px;
+}
+.tl-ruler {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: #a1a1aa;
+  margin-bottom: 3px;
+}
+.track-bar {
+  position: relative;
+  height: 14px;
+  background: #f0f0f3;
   border-radius: 4px;
-  margin: 0 4px;
 }
+.seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.seg-trim {
+  background: rgba(161, 161, 170, 0.24);
+  border-radius: 3px;
+}
+.seg-keep {
+  background: #27272a;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background 0.14s;
+}
+.seg-keep:hover {
+  background: #3f3f46;
+}
+.seg-cut {
+  background: rgba(225, 29, 72, 0.14);
+  border-left: 1.5px solid #e11d48;
+  border-right: 1.5px solid #e11d48;
+  cursor: pointer;
+  z-index: 2;
+}
+.seg-cut.pause {
+  background: rgba(217, 119, 6, 0.16);
+  border-left-color: #d97706;
+  border-right-color: #d97706;
+}
+.blade-pin {
+  position: absolute;
+  top: -15px;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 15px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #e11d48;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+}
+.blade-pin.pause {
+  background: #d97706;
+}
+
+.blade-foot {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.blade-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: #f4f4f5;
+  color: #18181b;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.14s;
+}
+.blade-chip:hover {
+  background: #e4e4e7;
+}
+.bc-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #e11d48;
+}
+.bc-dot.pause {
+  background: #d97706;
+}
+.bc-idx {
+  font-weight: 600;
+}
+.bc-time {
+  color: #71717a;
+}
+.bc-detail {
+  color: #18181b;
+  font-weight: 500;
+}
+.v-reasons-inline {
+  margin-left: auto;
+  font-size: 11px;
+  color: #71717a;
+}
+.tl-empty {
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+.t-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* 总览矩阵：无绿极简表 */
+.ml-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.ml-dot.ok {
+  background: #71717a;
+}
+.ml-dot.redo {
+  background: #d97706;
+}
+.ml-dot.miss {
+  background: #e11d48;
+}
+
 .scroll {
   overflow-x: auto;
 }
+.overview {
+  width: 100%;
+  border-collapse: collapse;
+}
 .overview th,
 .overview td {
-  border: 1px solid #e6e9ee;
-  padding: 6px 8px;
+  border-bottom: 1px solid #f0f0f3;
+  padding: 9px 10px;
   font-size: 13px;
   text-align: center;
 }
+.overview th {
+  color: #71717a;
+  font-weight: 500;
+  font-size: 12px;
+}
 .overview th a {
   cursor: pointer;
-  color: #2080f0;
+  color: #18181b;
+  text-decoration: none;
+  font-weight: 600;
+}
+.overview th a:hover {
+  text-decoration: underline;
 }
 .overview .sent {
   text-align: left;
   min-width: 300px;
+  color: #18181b;
+}
+.sent-no {
+  display: inline-block;
+  width: 22px;
+  color: #a1a1aa;
+  font-size: 12px;
+  font-weight: 600;
 }
 .overview .pause {
   white-space: nowrap;
-  color: #5c6370;
+  min-width: 136px;
 }
-.ok {
-  background: #f0faf4;
-  color: #18a058;
+.pause-bar-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
-.redo {
-  background: #fff7e6;
-  color: #c27803;
+.pause-bar-bg {
+  flex: 1;
+  height: 4px;
+  background: #f0f0f3;
+  border-radius: 999px;
+  overflow: hidden;
 }
-.miss {
-  background: #fdecee;
-  color: #d03050;
+.pause-bar-fill {
+  height: 100%;
+  background: #27272a;
+  border-radius: 999px;
 }
-.cell {
-  display: block;
-  cursor: default;
+.pause-val {
+  font-size: 12px;
+  color: #52525b;
+  width: 38px;
+  text-align: right;
+}
+.m-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 12px;
   font-weight: 600;
+  cursor: pointer;
 }
+.m-badge.ok {
+  background: #f4f4f5;
+  color: #52525b;
+}
+.m-badge.redo {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+.m-badge.miss {
+  background: rgba(225, 29, 72, 0.1);
+  color: #be123c;
+}
+
 .player {
   width: 100%;
   max-height: 70vh;
   background: #000;
+  border-radius: 10px;
+}
+
+@media (max-width: 1024px) {
+  .kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi-cell {
+    border-bottom: 1px solid #f0f0f3;
+  }
+  .t-row {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .t-ops {
+    justify-content: flex-start;
+  }
+  .upload-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

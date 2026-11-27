@@ -1,5 +1,13 @@
 // 后端接口的薄封装。出错时抛出带中文说明的 Error。
 
+export interface DecisionSummary {
+  total: number
+  kept: number
+  dropped: number
+  edited: number
+  reasons: Record<string, number>
+}
+
 export interface VideoView {
   id: string
   batch_id: string
@@ -17,6 +25,11 @@ export interface VideoView {
   has_preview: boolean
   has_output: boolean
   has_cutlist: boolean
+  has_asr: boolean
+  has_decision: boolean
+  spans: Span[]
+  pauses: Pause[]
+  decision_summary: DecisionSummary
 }
 
 export interface Snapshot {
@@ -35,19 +48,48 @@ export interface BatchRow {
   video_count: number
   done_count: number
   size: number
+  total_raw_duration: number
+  total_out_duration: number
+  total_cuts: number
 }
 
-export interface Unit { id: number; start: number; end: number; text: string; is_main: boolean }
-export interface Decision { id: number; keep: boolean; reason: string; note: string; edited?: boolean }
+export interface Unit { id: number; start: number; end: number; text: string; is_main: boolean; gap_before?: number }
+export interface Decision { id: number; keep: boolean; reason: string; note: string; edited?: boolean; covered?: boolean; ai_keep?: boolean }
 export interface Span { start: number; end: number; unit_from: number; unit_to: number }
 export interface Pause { kind: string; unit_before: number; unit_after: number; before: number | null; after: number; norm: number | null }
+export interface DroppedUnit {
+  id: number
+  start: number
+  end: number
+  text: string
+  is_main: boolean
+  reason: string
+  note: string
+}
+export interface BladeInfo {
+  index: number
+  cut_start: number
+  cut_end: number
+  cut_duration: number
+  out_time: number
+  kind: string
+  pause_before: number | null
+  pause_after: number | null
+  norm: number | null
+  unit_before: number
+  unit_after: number
+  dropped_units: DroppedUnit[]
+}
 export interface VideoDetail {
   video: VideoView
-  info: { duration: number; fps: number }
+  info: { duration: number; fps: number; width?: number; height?: number; hdr?: boolean }
   units: Unit[]
   decisions: Decision[]
   spans: Span[]
   pauses: Pause[]
+  blades: BladeInfo[]
+  head_trim: number
+  tail_trim: number
 }
 export interface OverviewRow { status: string; redo: number; teacher: boolean; kept: string; dropped: string[] }
 export interface Overview {
@@ -64,6 +106,9 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      window.dispatchEvent(new CustomEvent('koubo:unauthorized'))
+    }
     let detail = `请求失败（${res.status}）`
     try {
       detail = (await res.json()).detail ?? detail
@@ -76,6 +121,9 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
 }
 
 export const api = {
+  authStatus: () => request<{ enabled: boolean; authenticated: boolean }>('GET', '/api/auth/status'),
+  login: (password: string) => request<{ ok: boolean }>('POST', '/api/auth/login', { password }),
+  logout: () => request<{ ok: boolean }>('POST', '/api/auth/logout'),
   system: () => request<{ disk_free: number; storage_used: number }>('GET', '/api/system'),
   batches: () => request<BatchRow[]>('GET', '/api/batches'),
   createBatch: (name: string, script_text: string) => request<Snapshot>('POST', '/api/batches', { name, script_text }),
@@ -101,6 +149,9 @@ export function uploadVideo(batchId: string, file: File, onProgress: (p: number)
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total)
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) return resolve(JSON.parse(xhr.responseText))
+      if (xhr.status === 401) {
+        window.dispatchEvent(new CustomEvent('koubo:unauthorized'))
+      }
       let detail = `上传失败（${xhr.status}）`
       try {
         detail = JSON.parse(xhr.responseText).detail ?? detail
@@ -119,13 +170,17 @@ export function uploadVideo(batchId: string, file: File, onProgress: (p: number)
 export const fmt = {
   dur(s: number | null | undefined): string {
     if (s == null) return '—'
-    const m = Math.floor(s / 60)
-    const r = s - m * 60
-    return m ? `${m}分${r.toFixed(0).padStart(2, '0')}秒` : `${r.toFixed(1)}秒`
+    const total = Math.round(s)
+    if (total < 60) return `${s.toFixed(1)}秒`
+    const m = Math.floor(total / 60)
+    const r = total % 60
+    return `${m}分${String(r).padStart(2, '0')}秒`
   },
   clock(s: number): string {
-    const m = Math.floor(s / 60)
-    return `${m}:${(s - m * 60).toFixed(1).padStart(4, '0')}`
+    const tenths = Math.max(0, Math.round(s * 10))
+    const m = Math.floor(tenths / 600)
+    const sec = ((tenths % 600) / 10).toFixed(1).padStart(4, '0')
+    return `${m}:${sec}`
   },
   size(b: number): string {
     if (b >= 1 << 30) return (b / (1 << 30)).toFixed(1) + ' GB'
