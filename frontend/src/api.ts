@@ -91,6 +91,12 @@ export interface VideoDetail {
   head_trim: number
   tail_trim: number
 }
+export interface ExportUrlItem {
+  id: string
+  filename: string
+  url: string
+  size: number
+}
 export interface OverviewRow { status: string; redo: number; teacher: boolean; kept: string; dropped: string[] }
 export interface Overview {
   sentences: string[]
@@ -139,6 +145,11 @@ export const api = {
   editDecisions: (id: string, keep: Record<number, boolean>) =>
     request<VideoDetail>('PUT', `/api/videos/${id}/decisions`, { keep }),
   render: (id: string) => request<VideoView>('POST', `/api/videos/${id}/render`),
+  exportUrls: (batchId: string, vid = '') =>
+    request<{ batch_name: string; items: ExportUrlItem[] }>(
+      'GET',
+      `/api/batches/${batchId}/export-urls${vid ? `?vid=${encodeURIComponent(vid)}` : ''}`,
+    ),
 }
 
 type CosInitResp =

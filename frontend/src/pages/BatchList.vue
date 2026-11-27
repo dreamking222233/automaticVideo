@@ -3,6 +3,7 @@ import { NButton, NEmpty, NInput, NPopconfirm, NProgress, useMessage } from 'nai
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, fmt, STATUS_TEXT, type BatchRow } from '../api'
+import { isIOS, isMobileDevice, stashPendingFiles } from '../mobile'
 
 const router = useRouter()
 const message = useMessage()
@@ -11,6 +12,7 @@ const disk = ref<{ disk_free: number; storage_used: number } | null>(null)
 const name = ref('')
 const script = ref('')
 const creating = ref(false)
+const mobileMode = isMobileDevice() || isIOS()
 
 const WORKFLOW_STEPS = [
   { step: '01', title: '语音转写与说话人分离', tag: '并行' },
@@ -53,6 +55,23 @@ async function create() {
   creating.value = true
   try {
     const snap = await api.createBatch(name.value, script.value)
+    router.push(`/batch/${snap.batch.id}`)
+  } catch (e) {
+    message.error((e as Error).message)
+  } finally {
+    creating.value = false
+  }
+}
+
+async function pickAndCreate(ev: Event) {
+  const el = ev.target as HTMLInputElement
+  const picked = el.files ? Array.from(el.files) : []
+  el.value = ''
+  if (!picked.length) return
+  creating.value = true
+  try {
+    const snap = await api.createBatch(name.value, script.value)
+    stashPendingFiles(picked)
     router.push(`/batch/${snap.batch.id}`)
   } catch (e) {
     message.error((e as Error).message)
@@ -132,10 +151,20 @@ onMounted(load)
           />
         </div>
 
-        <NButton type="primary" size="large" block :loading="creating" @click="create">
-          创建并上传视频
+        <label class="pick-create" :class="{ disabled: creating }">
+          {{ creating ? '正在创建…' : mobileMode ? '从相册多选视频并新建' : '选择视频并新建批次' }}
+          <input
+            type="file"
+            multiple
+            accept="video/*,.mov,.mp4,.m4v"
+            :disabled="creating"
+            @change="pickAndCreate"
+          />
+        </label>
+        <NButton size="medium" block quaternary :loading="creating" @click="create">
+          仅创建空批次
         </NButton>
-        <p class="form-hint">支持拖入 .mov / .mp4 / .m4v，建议每批 3 条以上以建立全班节奏基准。</p>
+        <p class="form-hint">支持从相册多选 .mov / .mp4 / .m4v，建议每批 3 条以上以建立全班节奏基准。</p>
       </div>
     </section>
 
@@ -372,6 +401,30 @@ h2 {
   color: #71717a;
   line-height: 1.5;
 }
+.pick-create {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 42px;
+  border-radius: 999px;
+  background: #18181b;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.16s ease;
+}
+.pick-create:hover {
+  background: #3f3f46;
+}
+.pick-create.disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+.pick-create input {
+  display: none;
+}
 
 .empty-box {
   padding: 48px 0;
@@ -502,6 +555,49 @@ h2 {
   }
   .pl-sep {
     display: none;
+  }
+}
+@media (max-width: 768px) {
+  h1 {
+    font-size: 22px;
+  }
+  .sys-stats {
+    width: 100%;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .stat {
+    align-items: flex-start;
+  }
+  .process-line {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 9px 12px;
+  }
+  .process-line::-webkit-scrollbar {
+    display: none;
+  }
+  .pl-item {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .create-panel,
+  .list-panel {
+    padding: 18px 16px;
+  }
+  .batch-row {
+    padding: 14px 4px;
+    gap: 12px;
+  }
+  .br-metrics {
+    width: 100%;
+    gap: 14px;
+  }
+  .br-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 }
 </style>

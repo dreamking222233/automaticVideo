@@ -5,6 +5,8 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, fmt, STATUS_TEXT, uploadVideo, type Overview, type Pause, type Snapshot, type Span, type VideoView } from '../api'
+import AlbumSaveModal from '../components/AlbumSaveModal.vue'
+import { acquireWakeLock, canShareVideoFiles, consumePendingFiles, isIOS, isMobileDevice, releaseWakeLock } from '../mobile'
 
 const props = defineProps<{ id: string }>()
 const router = useRouter()
@@ -20,6 +22,10 @@ const playing = ref<VideoView | null>(null)
 const dragOver = ref(false)
 const showScriptPreview = ref(false)
 const showImportDrawer = ref(false)
+const showAlbumModal = ref(false)
+const albumVideoId = ref('')
+const mobileMode = isMobileDevice() || isIOS()
+const allowAlbumSave = computed(() => canShareVideoFiles() || isIOS())
 let source: EventSource | null = null
 
 const busy = computed(() => !!snap.value?.running)
@@ -35,7 +41,13 @@ const uploadStats = computed(() => {
 })
 const hasResults = computed(() => !!snap.value?.videos.some((v) => v.has_cutlist))
 const hasOutputs = computed(() => !!snap.value?.videos.some((v) => v.has_output))
+const outputCount = computed(() => snap.value?.videos.filter((v) => v.has_output).length ?? 0)
 const analysed = computed(() => !!snap.value?.script.sentences.length)
+
+function openAlbumModal(vid = '') {
+  albumVideoId.value = vid
+  showAlbumModal.value = true
+}
 
 const batchStats = computed(() => {
   const vs = snap.value?.videos ?? []
@@ -273,21 +285,34 @@ async function addFiles(files: FileList | File[] | null) {
     return { file, row: uploads.value[uploads.value.length - 1] }
   })
 
-  const FILE_CONCURRENCY = 10
-  let cursor = 0
-  async function worker() {
-    while (cursor < jobs.length) {
-      const { file, row } = jobs[cursor++]
-      try {
-        await uploadVideo(props.id, file, (p) => (row.progress = p))
-        row.progress = 1
-      } catch (e) {
-        row.error = (e as Error).message
+  await acquireWakeLock()
+  try {
+    const FILE_CONCURRENCY = 10
+    let cursor = 0
+    async function worker() {
+      while (cursor < jobs.length) {
+        const { file, row } = jobs[cursor++]
+        try {
+          await uploadVideo(props.id, file, (p) => (row.progress = p))
+          row.progress = 1
+        } catch (e) {
+          row.error = (e as Error).message
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(FILE_CONCURRENCY, jobs.length) }, worker))
+    uploads.value = uploads.value.filter((u) => u.error)
+  } finally {
+    await releaseWakeLock()
   }
-  await Promise.all(Array.from({ length: Math.min(FILE_CONCURRENCY, jobs.length) }, worker))
-  uploads.value = uploads.value.filter((u) => u.error)
+}
+
+function onFilePick(ev: Event) {
+  const el = ev.target as HTMLInputElement
+  // 在 WebKit / iOS 下先拷贝 File[] 再清空 input，避免异步上传时 FileList 引用被置空
+  const picked = el.files ? Array.from(el.files) : []
+  el.value = ''
+  addFiles(picked)
 }
 
 function onDrop(e: DragEvent) {
@@ -315,6 +340,11 @@ function cellClass(status: string) {
 onMounted(async () => {
   await run(async () => apply(await api.batch(props.id)))
   connect()
+  const pending = consumePendingFiles()
+  if (pending.length) {
+    showImportDrawer.value = true
+    addFiles(pending)
+  }
 })
 onBeforeUnmount(() => source?.close())
 </script>
@@ -343,9 +373,19 @@ onBeforeUnmount(() => source?.close())
       </div>
 
       <NSpace align="center">
-        <NButton v-if="hasOutputs" type="primary" tag="a" :href="`/api/batches/${id}/download`" :disabled="busy">
-          全部下载 (.zip)
-        </NButton>
+        <template v-if="hasOutputs">
+          <NButton v-if="allowAlbumSave" type="primary" :disabled="busy" @click="openAlbumModal('')">
+            存入手机相册 ({{ outputCount }}条)
+          </NButton>
+          <NButton
+            :type="allowAlbumSave ? 'default' : 'primary'"
+            tag="a"
+            :href="`/api/batches/${id}/download`"
+            :disabled="busy"
+          >
+            {{ allowAlbumSave ? '下载 (.zip)' : '全部下载 (.zip)' }}
+          </NButton>
+        </template>
         <NPopconfirm @positive-click="clean">
           <template #trigger><NButton :disabled="busy">清理中间文件</NButton></template>
           删掉原片副本、音频和预览小样，只留成片。清理后这一批不能再调整或重新导出。
@@ -453,27 +493,35 @@ onBeforeUnmount(() => source?.close())
       <div v-if="showImportDrawer" class="drawer-box">
         <div class="upload-grid">
           <div>
-            <div
+            <label
               class="drop"
               :class="{ over: dragOver, disabled: busy }"
               @dragover.prevent="dragOver = true"
               @dragleave="dragOver = false"
               @drop.prevent="onDrop"
             >
-              <div>将同一篇稿子的视频拖入此处，或</div>
-              <label class="pick">
-                选择本地文件
-                <input type="file" multiple accept=".mov,.mp4,.m4v,video/*" :disabled="busy"
-                       @change="addFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
-              </label>
-              <div class="drop-hint">支持 .mov / .mp4 / .m4v</div>
-            </div>
+              <div>{{ mobileMode ? '点击下方直接从手机相册多选视频' : '将同一篇稿子的视频拖入此处，或' }}</div>
+              <span class="pick">
+                {{ mobileMode ? '从相册多选视频' : '选择本地文件' }}
+              </span>
+              <input
+                type="file"
+                multiple
+                accept="video/*,.mov,.mp4,.m4v"
+                :disabled="busy"
+                @change="onFilePick"
+              />
+              <div class="drop-hint">支持 .mov / .mp4 / .m4v · 可同时选中全班视频</div>
+            </label>
             <div v-if="uploading" class="upload-summary">
               <span>正在并行上传 {{ uploadStats.count }} 条</span>
               <span class="us-sep">·</span>
               <span>{{ fmt.size(uploadStats.rate) }}/s</span>
               <span class="us-sep">·</span>
               <span>总进度 {{ uploadStats.pct }}%</span>
+            </div>
+            <div v-if="uploading && mobileMode" class="wakelock-tip">
+              上传过程中请保持屏幕常亮，不要切换到后台或锁屏
             </div>
             <div v-for="u in uploads" :key="u.uid" class="uploading">
               <span class="up-name">{{ u.name }}</span>
@@ -647,6 +695,9 @@ onBeforeUnmount(() => source?.close())
               精修
             </NButton>
             <NButton v-if="v.has_output" size="small" quaternary @click="playing = v">播放</NButton>
+            <NButton v-if="v.has_output && allowAlbumSave" size="small" quaternary @click="openAlbumModal(v.id)">
+              存相册
+            </NButton>
             <NButton v-if="v.has_output" size="small" quaternary tag="a" :href="`/api/videos/${v.id}/output?download=1`">下载</NButton>
             <NPopconfirm v-if="!busy" @positive-click="removeVideo(v)">
               <template #trigger><NButton size="small" quaternary>移除</NButton></template>
@@ -718,9 +769,11 @@ onBeforeUnmount(() => source?.close())
       </div>
     </section>
 
-    <NModal :show="!!playing" preset="card" :title="playing?.filename" style="width: 780px" @update:show="playing = null">
-      <video v-if="playing" :src="`/api/videos/${playing.id}/output?t=${playing.out_duration}`" controls autoplay class="player" />
+    <NModal :show="!!playing" preset="card" :title="playing?.filename" style="width: min(780px, 94vw)" @update:show="playing = null">
+      <video v-if="playing" :src="`/api/videos/${playing.id}/output?t=${playing.out_duration}`" controls autoplay playsinline webkit-playsinline class="player" />
     </NModal>
+
+    <AlbumSaveModal v-model:show="showAlbumModal" :batch-id="id" :video-id="albumVideoId" />
   </template>
 </template>
 
@@ -933,6 +986,8 @@ h1 {
   gap: 18px;
 }
 .drop {
+  display: block;
+  cursor: pointer;
   border: 1.5px dashed #d4d4d8;
   border-radius: 12px;
   padding: 20px 16px;
@@ -942,6 +997,9 @@ h1 {
   color: #3f3f46;
   background: #f4f4f5;
   transition: 0.15s;
+}
+.drop input {
+  display: none;
 }
 .drop.over {
   border-color: #18181b;
@@ -954,7 +1012,7 @@ h1 {
 .pick {
   display: inline-block;
   margin-top: 4px;
-  padding: 3px 14px;
+  padding: 4px 16px;
   background: #18181b;
   color: #ffffff;
   border-radius: 999px;
@@ -962,8 +1020,10 @@ h1 {
   font-weight: 500;
   cursor: pointer;
 }
-.pick input {
-  display: none;
+.wakelock-tip {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #71717a;
 }
 .drop-hint {
   margin-top: 4px;
@@ -1472,6 +1532,50 @@ h2 {
   }
   .upload-grid {
     grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 768px) {
+  h1 {
+    font-size: 20px;
+  }
+  .kpi-cell {
+    padding: 13px 14px;
+  }
+  .kpi-num {
+    font-size: 21px;
+  }
+  .pipe-bar {
+    padding: 12px 14px;
+    gap: 12px;
+  }
+  .stepper {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 16px;
+    padding-bottom: 2px;
+  }
+  .stepper::-webkit-scrollbar {
+    display: none;
+  }
+  .step-item {
+    flex-shrink: 0;
+  }
+  .pipe-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .drawer-box,
+  .tracks-panel,
+  .matrix-card {
+    padding: 14px 16px;
+  }
+  .t-row {
+    padding: 14px 0;
+  }
+  .t-ops {
+    gap: 6px;
   }
 }
 </style>

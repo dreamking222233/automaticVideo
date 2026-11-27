@@ -3,11 +3,15 @@ import { NButton, NProgress, NSpace, NSwitch, NTag, NTooltip, useMessage } from 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, fmt, type BladeInfo, type Snapshot, type VideoDetail } from '../api'
+import AlbumSaveModal from '../components/AlbumSaveModal.vue'
+import { canShareVideoFiles, isIOS } from '../mobile'
 
 const props = defineProps<{ id: string }>()
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const showAlbumModal = ref(false)
+const allowAlbumSave = canShareVideoFiles() || isIOS()
 
 const detail = ref<VideoDetail | null>(null)
 const player = ref<HTMLVideoElement | null>(null)
@@ -181,6 +185,9 @@ onBeforeUnmount(() => {
         <NButton type="primary" :disabled="video.status === 'working' || !video.has_source" @click="rerender">
           {{ video.has_output ? '重新导出成片' : '导出成片' }}
         </NButton>
+        <NButton v-if="video.has_output && !video.stale && allowAlbumSave" @click="showAlbumModal = true">
+          存入相册
+        </NButton>
         <NButton v-if="video.has_output && !video.stale" tag="a" :href="`/api/videos/${id}/output?download=1`">下载成片</NButton>
       </NSpace>
     </header>
@@ -190,7 +197,7 @@ onBeforeUnmount(() => {
       <!-- 左侧：播放器 + 双轨时间轴 + 刀口拆解 -->
       <div class="left-col">
         <section class="studio-card player-card">
-          <video v-if="video.has_preview" ref="player" :src="`/api/videos/${id}/preview`" controls class="player" />
+          <video v-if="video.has_preview" ref="player" :src="`/api/videos/${id}/preview`" controls playsinline webkit-playsinline preload="metadata" class="player" />
           <div v-else class="noprev muted">预览小样正在生成，请稍候刷新</div>
 
           <div class="ctl-bar">
@@ -449,6 +456,8 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
+
+    <AlbumSaveModal v-model:show="showAlbumModal" :batch-id="video.batch_id" :video-id="id" />
   </template>
 </template>
 
@@ -1015,6 +1024,29 @@ h1 {
   }
   .left-col {
     position: static;
+  }
+}
+@media (max-width: 768px) {
+  h1 {
+    font-size: 20px;
+  }
+  .player-card,
+  .blades-panel,
+  .units-panel {
+    padding: 14px 14px;
+  }
+  .flag-btn {
+    width: 24px;
+    height: 22px;
+    font-size: 11px;
+  }
+  .nle-track {
+    height: 28px;
+  }
+  .segmented {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
 }
 </style>

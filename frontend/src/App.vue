@@ -203,6 +203,7 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
   font-variant-numeric: tabular-nums;
 }
 .shell {
@@ -321,13 +322,21 @@ body {
 }
 
 @media (max-width: 768px) {
-  .topbar-inner,
+  .topbar-inner {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
   .page {
-    padding-left: 16px;
-    padding-right: 16px;
+    padding: 18px 14px calc(40px + env(safe-area-inset-bottom));
   }
   .topbar-meta {
     display: none;
+  }
+  input,
+  textarea,
+  .n-input__input-el,
+  .n-input__textarea-el {
+    font-size: 16px !important;
   }
 }
 </style>

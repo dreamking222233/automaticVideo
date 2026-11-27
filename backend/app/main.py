@@ -506,6 +506,58 @@ def download_batch(bid: str):
     return FileResponse(zpath, filename=dl_name, media_type="application/zip")
 
 
+@app.get("/api/batches/{bid}/export-urls")
+def batch_export_urls(bid: str, vid: str = "") -> dict:
+    """返回批次（或指定单条）已导出成片的直连下载信息，供手机端并发拉取后一键存入系统相册。"""
+    b = need_batch(bid)
+    items: list[dict] = []
+    used: set[str] = set()
+    dl_host = cos_store.browser_download_host() if cos_store.enabled() else None
+
+    for v in store.list_videos(bid):
+        name = Path(v["filename"]).stem + ".mp4"
+        while name in used:
+            name = Path(name).stem + "_" + v["id"][:4] + ".mp4"
+        used.add(name)
+        if vid and v["id"] != vid:
+            continue
+
+        vdir = store.video_dir(v)
+        p = vdir / "output.mp4"
+        cos_key = cos_store.has_file(vdir, "output.mp4")
+
+        if cos_store.enabled() and not cos_key and p.exists():
+            try:
+                cos_key = f"batches/{bid}/{v['id']}/output.mp4"
+                cos_store.put_file(p, cos_key, meta_dir=vdir, meta_name="output.mp4")
+            except Exception:
+                logger.exception("生成存相册链接时同步 COS 失败 vid=%s", v["id"])
+                cos_key = None
+
+        if not p.exists() and not cos_key:
+            continue
+
+        if cos_key:
+            meta = cos_store.read_meta(vdir).get("output.mp4") or {}
+            size = p.stat().st_size if p.exists() else int(meta.get("size") or 0)
+            url = cos_store.presign_url(
+                "GET",
+                cos_key,
+                {"response-content-type": "video/mp4"},
+                expires=7200,
+                custom_host=dl_host,
+            )
+        else:
+            size = p.stat().st_size
+            url = f"/api/videos/{v['id']}/output"
+
+        items.append({"id": v["id"], "filename": name, "url": url, "size": size})
+
+    if not items:
+        raise HTTPException(404, "还没有导出好的成片")
+    return {"batch_name": b["name"], "items": items}
+
+
 # ---------- 视频 ----------
 class CosInitIn(BaseModel):
     filename: str
