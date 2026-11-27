@@ -25,6 +25,9 @@ META_FILE = "cos_meta.json"
 _meta_lock = threading.RLock()
 _pull_locks_guard = threading.Lock()
 _pull_locks: dict[str, threading.Lock] = {}
+_accel_lock = threading.Lock()
+_accel_ready_val: bool | None = None
+_accel_checked_at: float = 0.0
 
 
 class CosError(RuntimeError):
@@ -38,6 +41,18 @@ def enabled() -> bool:
 
 def host() -> str:
     return f"{config.COS_BUCKET}.cos.{config.COS_REGION}.myqcloud.com"
+
+
+def regional_cn_host() -> str:
+    return f"{config.COS_BUCKET}.cos.{config.COS_REGION}.tencentcos.cn"
+
+
+def accelerate_host() -> str:
+    return f"{config.COS_BUCKET}.cos.accelerate.myqcloud.com"
+
+
+def accelerate_cn_host() -> str:
+    return f"{config.COS_BUCKET}.cos.accelerate.tencentcos.cn"
 
 
 def _norm_path(key: str) -> str:
@@ -54,6 +69,7 @@ def _sign_parts(
     path: str,
     params: dict[str, str] | None = None,
     expires: int = 3600,
+    custom_host: str | None = None,
 ) -> tuple[str, list[tuple[str, str]], str]:
     """按腾讯云 COS XML API v5 规范计算签名（仅签名 host 头 + 全部查询参数）。"""
     if not enabled():
@@ -67,7 +83,7 @@ def _sign_parts(
     param_str = "&".join(f"{k}={v}" for k, v in norm_params)
     param_list = ";".join(k for k, _ in norm_params)
 
-    h = host().lower()
+    h = (custom_host or host()).lower()
     header_str = f"host={urllib.parse.quote(h, safe='')}"
     # HttpString 中路径须使用原始未编码或与请求一致的 Canonical URI（COS 对 key 中常见字符不转义）
     http_string = f"{method.lower()}\n{path}\n{param_str}\n{header_str}\n"
@@ -87,16 +103,24 @@ def _sign_parts(
     return auth, [(k, urllib.parse.quote(str(v), safe="-_.~")) for k, v in raw_params.items()], key_time
 
 
-def _auth_headers(method: str, path: str, params: dict[str, str] | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
-    auth, _, _ = _sign_parts(method, path, params=params, expires=600)
-    headers = {"Host": host(), "Authorization": auth}
+def _auth_headers(
+    method: str,
+    path: str,
+    params: dict[str, str] | None = None,
+    extra: dict[str, str] | None = None,
+    custom_host: str | None = None,
+) -> dict[str, str]:
+    target = custom_host or host()
+    auth, _, _ = _sign_parts(method, path, params=params, expires=600, custom_host=target)
+    headers = {"Host": target, "Authorization": auth}
     if extra:
         headers.update(extra)
     return headers
 
 
-def _request_url(path: str, params: dict[str, str] | None = None) -> str:
-    base = f"https://{host()}{_quote_key_path(path)}"
+def _request_url(path: str, params: dict[str, str] | None = None, custom_host: str | None = None) -> str:
+    target = custom_host or host()
+    base = f"https://{target}{_quote_key_path(path)}"
     if not params:
         return base
     qs = "&".join(
@@ -106,10 +130,17 @@ def _request_url(path: str, params: dict[str, str] | None = None) -> str:
     return f"{base}?{qs}"
 
 
-def presign_url(method: str, key: str, params: dict[str, str] | None = None, expires: int = 3600) -> str:
+def presign_url(
+    method: str,
+    key: str,
+    params: dict[str, str] | None = None,
+    expires: int = 3600,
+    custom_host: str | None = None,
+) -> str:
     """生成浏览器可直接直传或下载的 COS 预签名 HTTPS URL。"""
+    target = custom_host or host()
     path = _norm_path(key)
-    auth, _, _ = _sign_parts(method, path, params=params, expires=expires)
+    auth, _, _ = _sign_parts(method, path, params=params, expires=expires, custom_host=target)
     query_items: list[str] = []
     if params:
         for k, v in params.items():
@@ -120,7 +151,7 @@ def presign_url(method: str, key: str, params: dict[str, str] | None = None, exp
     for kv in auth.split("&"):
         k, val = kv.split("=", 1)
         query_items.append(f"{k}={urllib.parse.quote(val, safe='-_.~')}")
-    return f"https://{host()}{_quote_key_path(path)}?{'&'.join(query_items)}"
+    return f"https://{target}{_quote_key_path(path)}?{'&'.join(query_items)}"
 
 
 def _retry_request(
@@ -185,6 +216,75 @@ def ensure_cors() -> None:
     if r.status_code not in (200, 204):
         raise CosError(f"设置 COS CORS 失败 HTTP {r.status_code}: {r.text[:300]}")
     logger.info("COS CORS 配置已就绪 bucket=%s region=%s", config.COS_BUCKET, config.COS_REGION)
+
+
+def _accelerate_ready(force: bool = False) -> bool:
+    """探测存储桶全球加速域名是否已可用（未生效前缓存 30s 避免重复探测）。"""
+    global _accel_ready_val, _accel_checked_at
+    if not enabled():
+        return False
+    now = time.time()
+    with _accel_lock:
+        if _accel_ready_val is True and not force:
+            return True
+        if not force and _accel_ready_val is False and (now - _accel_checked_at) < 30.0:
+            return False
+    ready = False
+    try:
+        acc_h = accelerate_host()
+        headers = _auth_headers("HEAD", "/", custom_host=acc_h)
+        r = httpx.head(f"https://{acc_h}/", headers=headers, timeout=4.0)
+        ready = r.status_code in (200, 404)
+    except Exception as e:
+        logger.debug("探测 COS 全球加速失败 err=%s", e)
+        ready = False
+    with _accel_lock:
+        _accel_ready_val = ready
+        _accel_checked_at = time.time()
+    return ready
+
+
+def ensure_accelerate() -> bool:
+    """尝试开启存储桶全球加速；若账号不支持或未启用成功则告警并自动回退区域域名。"""
+    if not enabled():
+        return False
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<AccelerateConfiguration>"
+        "<Status>Enabled</Status>"
+        "</AccelerateConfiguration>"
+    ).encode("utf-8")
+    md5_b64 = base64.b64encode(hashlib.md5(xml_body).digest()).decode("ascii")
+    try:
+        r = _retry_request(
+            "PUT",
+            "/",
+            params={"accelerate": ""},
+            headers={"Content-Type": "application/xml", "Content-MD5": md5_b64},
+            content=xml_body,
+            timeout=20.0,
+        )
+        if r.status_code not in (200, 204):
+            logger.warning("开启 COS 全球加速未生效 status=%s body=%s", r.status_code, r.text[:200])
+            return False
+        ready = _accelerate_ready(force=True)
+        logger.info("已提交开启 COS 全球加速 bucket=%s ready=%s", config.COS_BUCKET, ready)
+        return ready
+    except Exception as e:
+        logger.warning("开启 COS 全球加速失败 bucket=%s err=%s", config.COS_BUCKET, e)
+        return False
+
+
+def browser_upload_hosts() -> list[str]:
+    """返回浏览器并发上传可用的多域名连接池列表（突破 HTTP/1.1 单域名 6 连接上限）。"""
+    if _accelerate_ready():
+        return [accelerate_host(), accelerate_cn_host(), host(), regional_cn_host()]
+    return [host(), regional_cn_host()]
+
+
+def browser_download_host() -> str:
+    """返回浏览器下载最优域名（若全球加速可用则优先走加速节点）。"""
+    return accelerate_host() if _accelerate_ready() else host()
 
 
 # ---------- 分片上传管理 ----------

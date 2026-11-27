@@ -208,7 +208,111 @@ async function putBlobWithRetry(
   throw lastErr ?? new Error('直传 COS 失败')
 }
 
-/** 上传一个文件（优先走 COS 分片并发直传），onProgress 回调 0~1 */
+interface MultipartJob {
+  mp: Extract<CosInitResp, { mode: 'cos_multipart' }>
+  file: File
+  partLoaded: number[]
+  completed: { part_number: number; etag: string }[]
+  nextIdx: number
+  totalParts: number
+  inFlight: number
+  aborted: boolean
+  onProgress: (p: number) => void
+  resolve: (parts: { part_number: number; etag: string }[]) => void
+  reject: (err: Error) => void
+}
+
+const GLOBAL_UPLOAD_SLOTS = 16
+const activeMultipartJobs: MultipartJob[] = []
+let activeUploadSlots = 0
+
+function scheduleMultipartParts() {
+  // 按当前完成比例最低优先（Fair Scheduling），让多文件齐头并进而非前几个占满连接
+  while (activeUploadSlots < GLOBAL_UPLOAD_SLOTS) {
+    let pick: MultipartJob | null = null
+    let lowestRatio = 2
+    for (const job of activeMultipartJobs) {
+      if (job.aborted || job.nextIdx >= job.totalParts) continue
+      const loaded = job.partLoaded.reduce((a, b) => a + b, 0)
+      const ratio = job.file.size > 0 ? loaded / job.file.size : 1
+      if (ratio < lowestRatio) {
+        lowestRatio = ratio
+        pick = job
+      }
+    }
+    if (!pick) return
+
+    const job = pick
+    const idx = job.nextIdx++
+    const start = idx * job.mp.part_size
+    const end = Math.min(job.file.size, start + job.mp.part_size)
+    const blob = job.file.slice(start, end)
+    activeUploadSlots++
+    job.inFlight++
+
+    putBlobWithRetry(job.mp.part_urls[idx], blob, (loaded) => {
+      if (job.aborted) return
+      job.partLoaded[idx] = loaded
+      const sum = job.partLoaded.reduce((a, b) => a + b, 0)
+      job.onProgress(job.file.size > 0 ? Math.min(0.98, sum / job.file.size) : 0.98)
+    })
+      .then((etag) => {
+        if (job.aborted) return
+        if (!etag) {
+          throw new Error('COS 未返回分片 ETag，请检查存储桶 CORS ExposeHeaders 配置')
+        }
+        job.completed.push({ part_number: idx + 1, etag })
+        job.inFlight--
+        if (job.completed.length === job.totalParts && job.inFlight === 0) {
+          removeJob(job)
+          job.completed.sort((a, b) => a.part_number - b.part_number)
+          job.resolve(job.completed)
+        }
+      })
+      .catch((err) => {
+        job.inFlight--
+        if (!job.aborted) {
+          job.aborted = true
+          removeJob(job)
+          job.reject(err as Error)
+        }
+      })
+      .finally(() => {
+        activeUploadSlots--
+        scheduleMultipartParts()
+      })
+  }
+}
+
+function removeJob(job: MultipartJob) {
+  const pos = activeMultipartJobs.indexOf(job)
+  if (pos >= 0) activeMultipartJobs.splice(pos, 1)
+}
+
+function runMultipartViaScheduler(
+  mp: Extract<CosInitResp, { mode: 'cos_multipart' }>,
+  file: File,
+  onProgress: (p: number) => void,
+): Promise<{ part_number: number; etag: string }[]> {
+  return new Promise((resolve, reject) => {
+    activeMultipartJobs.push({
+      mp,
+      file,
+      partLoaded: new Array<number>(mp.part_urls.length).fill(0),
+      completed: [],
+      nextIdx: 0,
+      totalParts: mp.part_urls.length,
+      inFlight: 0,
+      aborted: false,
+      onProgress,
+      resolve,
+      reject,
+    })
+    scheduleMultipartParts()
+  })
+}
+
+/** 上传一个文件（优先走 COS 全局并发调度 + 多域名分片直传），onProgress 回调 0~1 */
 export async function uploadVideo(batchId: string, file: File, onProgress: (p: number) => void): Promise<VideoView> {
   const init = await request<CosInitResp>('POST', `/api/batches/${batchId}/videos/cos-init`, {
     filename: file.name,
@@ -231,54 +335,18 @@ export async function uploadVideo(batchId: string, file: File, onProgress: (p: n
     return video
   }
 
-  // 分片并发直传：单文件内最多 4 个分片并行上传
-  const mp = init
-  const PART_CONCURRENCY = 4
-  const totalParts = mp.part_urls.length
-  const partLoaded = new Array<number>(totalParts).fill(0)
-  const completed: { part_number: number; etag: string }[] = []
-  let cursor = 0
-  let failed: Error | null = null
-
-  const updateProgress = () => {
-    const sum = partLoaded.reduce((a, b) => a + b, 0)
-    onProgress(file.size > 0 ? Math.min(0.98, sum / file.size) : 0.98)
-  }
-
-  async function worker() {
-    while (!failed) {
-      const idx = cursor++
-      if (idx >= totalParts) return
-      const start = idx * mp.part_size
-      const end = Math.min(file.size, start + mp.part_size)
-      const blob = file.slice(start, end)
-      try {
-        const etag = await putBlobWithRetry(mp.part_urls[idx], blob, (loaded) => {
-          partLoaded[idx] = loaded
-          updateProgress()
-        })
-        if (!etag) {
-          throw new Error('COS 未返回分片 ETag，请检查存储桶 CORS ExposeHeaders 配置')
-        }
-        completed.push({ part_number: idx + 1, etag })
-      } catch (e) {
-        failed = e as Error
-        return
-      }
-    }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(PART_CONCURRENCY, totalParts) }, worker))
-  if (failed) {
+  let completed: { part_number: number; etag: string }[]
+  try {
+    completed = await runMultipartViaScheduler(init, file, onProgress)
+  } catch (e) {
     request('POST', `/api/batches/${batchId}/videos/cos-abort`, {
       vid: init.vid,
       key: init.key,
       upload_id: init.upload_id,
     }).catch(() => {})
-    throw failed
+    throw e
   }
 
-  completed.sort((a, b) => a.part_number - b.part_number)
   const video = await request<VideoView>('POST', `/api/batches/${batchId}/videos/cos-complete`, {
     vid: init.vid,
     filename: file.name,

@@ -14,7 +14,8 @@ const snap = ref<Snapshot | null>(null)
 const overview = ref<Overview | null>(null)
 const scriptDraft = ref('')
 const scriptDirty = ref(false)
-const uploads = ref<{ uid: string; name: string; progress: number; error: string }[]>([])
+const uploads = ref<{ uid: string; name: string; size: number; progress: number; error: string }[]>([])
+const uploadStartAt = ref(0)
 const playing = ref<VideoView | null>(null)
 const dragOver = ref(false)
 const showScriptPreview = ref(false)
@@ -23,6 +24,15 @@ let source: EventSource | null = null
 
 const busy = computed(() => !!snap.value?.running)
 const uploading = computed(() => uploads.value.some((u) => u.progress < 1 && !u.error))
+const uploadStats = computed(() => {
+  const active = uploads.value.filter((u) => !u.error)
+  const totalBytes = active.reduce((s, u) => s + u.size, 0)
+  const doneBytes = active.reduce((s, u) => s + u.size * u.progress, 0)
+  const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 0
+  const elapsed = uploadStartAt.value > 0 ? Math.max(0.5, (Date.now() - uploadStartAt.value) / 1000) : 1
+  const rate = doneBytes / elapsed
+  return { count: active.length, pct, rate }
+})
 const hasResults = computed(() => !!snap.value?.videos.some((v) => v.has_cutlist))
 const hasOutputs = computed(() => !!snap.value?.videos.some((v) => v.has_output))
 const analysed = computed(() => !!snap.value?.script.sentences.length)
@@ -252,15 +262,18 @@ async function addFiles(files: FileList | File[] | null) {
   if (!files) return
   const list = Array.from(files)
   if (!list.length) return
+  if (!uploading.value) {
+    uploadStartAt.value = Date.now()
+  }
 
-  // 先将本批选择的文件全部加入队列，再以 3 路文件并发池上传
+  // 先将本批选择的文件全部加入队列，再同时并行启动（最多 10 文件协同全局分片调度）
   const jobs = list.map((file) => {
-    const row = { uid: `${++uploadUidSeq}-${file.name}`, name: file.name, progress: 0, error: '' }
+    const row = { uid: `${++uploadUidSeq}-${file.name}`, name: file.name, size: file.size, progress: 0, error: '' }
     uploads.value.push(row)
     return { file, row: uploads.value[uploads.value.length - 1] }
   })
 
-  const FILE_CONCURRENCY = 3
+  const FILE_CONCURRENCY = 10
   let cursor = 0
   async function worker() {
     while (cursor < jobs.length) {
@@ -455,10 +468,20 @@ onBeforeUnmount(() => source?.close())
               </label>
               <div class="drop-hint">支持 .mov / .mp4 / .m4v</div>
             </div>
+            <div v-if="uploading" class="upload-summary">
+              <span>正在并行上传 {{ uploadStats.count }} 条</span>
+              <span class="us-sep">·</span>
+              <span>{{ fmt.size(uploadStats.rate) }}/s</span>
+              <span class="us-sep">·</span>
+              <span>总进度 {{ uploadStats.pct }}%</span>
+            </div>
             <div v-for="u in uploads" :key="u.uid" class="uploading">
-              <span>{{ u.name }}</span>
+              <span class="up-name">{{ u.name }}</span>
               <span v-if="u.error" class="err">{{ u.error }}</span>
-              <NProgress v-else type="line" :percentage="Math.round(u.progress * 100)" :height="4" style="width: 220px" />
+              <template v-else>
+                <NProgress type="line" :percentage="Math.round(u.progress * 100)" :show-indicator="false" :height="4" style="width: 180px" />
+                <span class="up-pct">{{ Math.round(u.progress * 100) }}%</span>
+              </template>
             </div>
           </div>
 
@@ -947,12 +970,33 @@ h1 {
   font-size: 12px;
   color: #71717a;
 }
+.upload-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #18181b;
+}
+.us-sep {
+  color: #a1a1aa;
+}
 .uploading {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-top: 8px;
+  gap: 10px;
+  margin-top: 7px;
   font-size: 12px;
+}
+.up-name {
+  min-width: 72px;
+  color: #3f3f46;
+}
+.up-pct {
+  color: #71717a;
+  font-size: 11px;
+  min-width: 34px;
 }
 .err {
   color: #e11d48;

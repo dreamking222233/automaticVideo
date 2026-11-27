@@ -40,8 +40,9 @@ VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
 def _safe_ensure_cors() -> None:
     try:
         cos_store.ensure_cors()
+        cos_store.ensure_accelerate()
     except Exception:
-        logger.exception("启动时自动配置 COS CORS 失败")
+        logger.exception("启动时初始化 COS CORS/全球加速失败")
 
 
 @asynccontextmanager
@@ -487,6 +488,7 @@ def download_batch(bid: str):
                 cos_key,
                 {"response-content-type": "application/zip", "response-content-disposition": _content_disposition(dl_name)},
                 expires=7200,
+                custom_host=cos_store.browser_download_host(),
             )
             return RedirectResponse(url, status_code=302)
 
@@ -552,21 +554,30 @@ def cos_upload_init(bid: str, body: CosInitIn) -> dict:
     vid = uuid.uuid4().hex[:10]
     key = f"batches/{bid}/{vid}/source{ext}"
     size = max(0, int(body.size))
-    if size <= 8 * 1024 * 1024:
+    hosts = cos_store.browser_upload_hosts()
+    offset = int(vid[:4], 16)
+
+    if size <= 4 * 1024 * 1024:
         return {
             "mode": "cos_put",
             "vid": vid,
             "key": key,
-            "put_url": cos_store.presign_url("PUT", key, expires=3600),
+            "put_url": cos_store.presign_url("PUT", key, expires=3600, custom_host=hosts[offset % len(hosts)]),
         }
 
-    # 分片大小不少于 8MB，同时确保总分片数 <= 500
-    part_size = max(8 * 1024 * 1024, ((size + 499) // 500 + 1048575) & ~1048575)
+    # 分片大小不少于 4MB（同时保证总分片数 <= 500），并均匀打散到多域名突破浏览器单域名 6 连接限制
+    part_size = max(4 * 1024 * 1024, ((size + 499) // 500 + 1048575) & ~1048575)
     num_parts = (size + part_size - 1) // part_size
     upload_id = cos_store.init_multipart(key)
     part_urls = [
-        cos_store.presign_url("PUT", key, {"partNumber": str(i), "uploadId": upload_id}, expires=7200)
-        for i in range(1, num_parts + 1)
+        cos_store.presign_url(
+            "PUT",
+            key,
+            {"partNumber": str(i + 1), "uploadId": upload_id},
+            expires=7200,
+            custom_host=hosts[(offset + i) % len(hosts)],
+        )
+        for i in range(num_parts)
     ]
     return {
         "mode": "cos_multipart",
@@ -702,7 +713,10 @@ def _file(v: dict, name: str, download_name: str | None = None):
         params = {"response-content-type": "video/mp4"}
         if download_name:
             params["response-content-disposition"] = _content_disposition(download_name)
-        return RedirectResponse(cos_store.presign_url("GET", cos_key, params, expires=7200), status_code=302)
+        return RedirectResponse(
+            cos_store.presign_url("GET", cos_key, params, expires=7200, custom_host=cos_store.browser_download_host()),
+            status_code=302,
+        )
     if not p.exists():
         raise HTTPException(404, "文件还没有生成")
     if config.NGINX_ACCEL_PREFIX:
