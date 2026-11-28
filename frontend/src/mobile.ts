@@ -3,6 +3,7 @@
 let wakeLockCount = 0
 let wakeSentinel: { release: () => Promise<void> } | null = null
 let pendingUploadFiles: File[] = []
+let pendingRefFile: File | null = null
 
 export function isIOS(): boolean {
   if (typeof navigator === 'undefined') return false
@@ -78,4 +79,14 @@ export function consumePendingFiles(): File[] {
   const list = pendingUploadFiles
   pendingUploadFiles = []
   return list
+}
+
+export function stashPendingRefFile(file: File | null): void {
+  pendingRefFile = file
+}
+
+export function consumePendingRefFile(): File | null {
+  const file = pendingRefFile
+  pendingRefFile = null
+  return file
 }

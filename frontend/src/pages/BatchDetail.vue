@@ -4,9 +4,9 @@ import {
 } from 'naive-ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, fmt, STATUS_TEXT, uploadVideo, type Overview, type Pause, type Snapshot, type Span, type VideoView } from '../api'
+import { api, fmt, STATUS_TEXT, uploadReference, uploadVideo, type Overview, type Pause, type Snapshot, type Span, type VideoView } from '../api'
 import AlbumSaveModal from '../components/AlbumSaveModal.vue'
-import { acquireWakeLock, canShareVideoFiles, consumePendingFiles, isIOS, isMobileDevice, releaseWakeLock } from '../mobile'
+import { acquireWakeLock, canShareVideoFiles, consumePendingFiles, consumePendingRefFile, isIOS, isMobileDevice, releaseWakeLock } from '../mobile'
 
 const props = defineProps<{ id: string }>()
 const router = useRouter()
@@ -17,6 +17,8 @@ const overview = ref<Overview | null>(null)
 const scriptDraft = ref('')
 const scriptDirty = ref(false)
 const uploads = ref<{ uid: string; name: string; size: number; progress: number; error: string }[]>([])
+const refUpload = ref<{ name: string; size: number; progress: number; error: string } | null>(null)
+const showRefMedia = ref(false)
 const uploadStartAt = ref(0)
 const playing = ref<VideoView | null>(null)
 const dragOver = ref(false)
@@ -43,6 +45,9 @@ const hasResults = computed(() => !!snap.value?.videos.some((v) => v.has_cutlist
 const hasOutputs = computed(() => !!snap.value?.videos.some((v) => v.has_output))
 const outputCount = computed(() => snap.value?.videos.filter((v) => v.has_output).length ?? 0)
 const analysed = computed(() => !!snap.value?.script.sentences.length)
+const isRefVideo = computed(() =>
+  ['.mov', '.mp4', '.m4v', '.webm'].includes((snap.value?.reference?.ext || '').toLowerCase()),
+)
 
 function openAlbumModal(vid = '') {
   albumVideoId.value = vid
@@ -320,6 +325,38 @@ function onDrop(e: DragEvent) {
   addFiles(e.dataTransfer?.files ?? null)
 }
 
+async function uploadRefFile(file: File) {
+  refUpload.value = { name: file.name, size: file.size, progress: 0, error: '' }
+  showRefMedia.value = false
+  await acquireWakeLock()
+  try {
+    const info = await uploadReference(props.id, file, (p) => {
+      if (refUpload.value) refUpload.value.progress = p
+    })
+    if (snap.value) snap.value.reference = info
+    refUpload.value = null
+    message.success('标准示范已上传，点击「开始剪辑 / 继续处理」按示范对齐剪辑')
+  } catch (e) {
+    if (refUpload.value) refUpload.value.error = (e as Error).message
+  } finally {
+    await releaseWakeLock()
+  }
+}
+
+function onRefPick(ev: Event) {
+  const el = ev.target as HTMLInputElement
+  const f = el.files?.[0] ?? null
+  el.value = ''
+  if (f) uploadRefFile(f)
+}
+
+const removeRef = () =>
+  run(async () => {
+    await api.deleteReference(props.id)
+    showRefMedia.value = false
+    if (snap.value) snap.value.reference = null
+  }, '已移除标准示范')
+
 const start = (force = false) =>
   run(async () => {
     if (scriptDirty.value) await saveScript()
@@ -341,8 +378,14 @@ onMounted(async () => {
   await run(async () => apply(await api.batch(props.id)))
   connect()
   const pending = consumePendingFiles()
-  if (pending.length) {
+  const pendingRef = consumePendingRefFile()
+  if (pending.length || pendingRef) {
     showImportDrawer.value = true
+  }
+  if (pendingRef) {
+    uploadRefFile(pendingRef)
+  }
+  if (pending.length) {
     addFiles(pending)
   }
 })
@@ -479,7 +522,15 @@ onBeforeUnmount(() => source?.close())
       <!-- 展开区 A：还原后的标准稿 -->
       <div v-if="showScriptPreview && analysed" class="drawer-box">
         <div class="drawer-head">
-          <span>{{ snap.script.source === 'provided' ? '用户提供标准稿' : 'AI 综合全班朗读还原的标准稿' }}</span>
+          <span>
+            {{
+              snap.script.source === 'provided'
+                ? '用户提供标准稿'
+                : snap.script.source === 'reference'
+                  ? '根据标准示范音视频提取'
+                  : 'AI 综合全班朗读还原的标准稿'
+            }}
+          </span>
           <span class="muted">共 {{ snap.script.sentences.length }} 句</span>
         </div>
         <div class="sp-list">
@@ -489,7 +540,7 @@ onBeforeUnmount(() => source?.close())
         </div>
       </div>
 
-      <!-- 展开区 B：上传视频与稿件设定 -->
+      <!-- 展开区 B：上传视频、标准示范与稿件设定 -->
       <div v-if="showImportDrawer" class="drawer-box">
         <div class="upload-grid">
           <div>
@@ -533,17 +584,91 @@ onBeforeUnmount(() => source?.close())
             </div>
           </div>
 
-          <div>
-            <div class="field-label">稿子原文 <span class="opt">可选 · 留空则由全班朗读自动还原</span></div>
-            <NInput
-              v-model:value="scriptDraft"
-              type="textarea"
-              :autosize="{ minRows: 4, maxRows: 7 }"
-              :disabled="busy"
-              placeholder="把这一批的稿子贴在这里"
-              @update:value="scriptDirty = true"
-            />
-            <div v-if="scriptDirty" class="dirty-tip">稿子有改动，点击「开始 / 继续处理」时自动保存</div>
+          <div class="right-import-col">
+            <div>
+              <div class="field-label">稿子原文 <span class="opt">可选 · 留空则由示范或全班自动还原</span></div>
+              <NInput
+                v-model:value="scriptDraft"
+                type="textarea"
+                :autosize="{ minRows: 3, maxRows: 6 }"
+                :disabled="busy"
+                placeholder="把这一批的稿子贴在这里"
+                @update:value="scriptDirty = true"
+              />
+              <div v-if="scriptDirty" class="dirty-tip">稿子有改动，点击「开始 / 继续处理」时自动保存</div>
+            </div>
+
+            <div class="ref-card">
+              <div class="ref-head">
+                <span class="field-label" style="margin-bottom: 0">
+                  标准示范音视频 <span class="opt">可选 · 自动保护道具声与拟声词</span>
+                </span>
+                <span v-if="snap.reference?.anchors_count" class="ref-badge">
+                  {{ snap.reference.anchors_count }} 处音效锚点
+                </span>
+              </div>
+
+              <div v-if="refUpload" class="ref-uploading">
+                <div class="ref-up-top">
+                  <span class="up-name">{{ refUpload.name }}</span>
+                  <span v-if="refUpload.error" class="err">{{ refUpload.error }}</span>
+                  <span v-else class="up-pct">{{ Math.round(refUpload.progress * 100) }}%</span>
+                </div>
+                <NProgress v-if="!refUpload.error" type="line" :percentage="Math.round(refUpload.progress * 100)" :show-indicator="false" :height="4" />
+              </div>
+
+              <div v-else-if="snap.reference" class="ref-existing">
+                <div class="ref-info">
+                  <span class="ref-fn">{{ snap.reference.filename }}</span>
+                  <span class="ref-meta">
+                    <template v-if="snap.reference.duration">{{ fmt.dur(snap.reference.duration) }} · </template>
+                    {{ fmt.size(snap.reference.size) }} · {{ snap.reference.stage }}
+                  </span>
+                </div>
+                <div v-if="snap.reference.error" class="err" style="font-size: 12px">{{ snap.reference.error }}</div>
+                <div class="ref-actions">
+                  <NButton v-if="snap.reference.has_media" size="tiny" quaternary @click="showRefMedia = !showRefMedia">
+                    {{ showRefMedia ? '收起试听' : '试听示范' }}
+                  </NButton>
+                  <label class="ref-replace" :class="{ disabled: busy }">
+                    替换
+                    <input
+                      type="file"
+                      accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.ogg,.flac,.caf,.mov,.mp4,.m4v"
+                      :disabled="busy"
+                      @change="onRefPick"
+                    />
+                  </label>
+                  <NButton size="tiny" quaternary :disabled="busy" @click="removeRef">移除</NButton>
+                </div>
+                <div v-if="showRefMedia && snap.reference.has_media" class="ref-player-wrap">
+                  <video
+                    v-if="isRefVideo"
+                    :src="`/api/batches/${id}/reference/media?t=${snap.reference.uploaded_at || 0}`"
+                    controls
+                    playsinline
+                    webkit-playsinline
+                    class="ref-video"
+                  />
+                  <audio
+                    v-else
+                    :src="`/api/batches/${id}/reference/media?t=${snap.reference.uploaded_at || 0}`"
+                    controls
+                    class="ref-audio"
+                  />
+                </div>
+              </div>
+
+              <label v-else class="ref-drop" :class="{ disabled: busy }">
+                <span>+ 上传老师示范录音或视频（.m4a / .mp3 / .wav / .mov）</span>
+                <input
+                  type="file"
+                  accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.ogg,.flac,.caf,.mov,.mp4,.m4v"
+                  :disabled="busy"
+                  @change="onRefPick"
+                />
+              </label>
+            </div>
           </div>
         </div>
       </div>
@@ -714,7 +839,7 @@ onBeforeUnmount(() => source?.close())
         <div>
           <h2>全班协同朗读与停顿基准</h2>
           <span class="th-sub">
-            {{ overview.source === 'provided' ? '用户提供标准稿' : 'AI 综合全班还原' }} · 悬停单元格查看保留与剪除原话
+            {{ overview.source === 'provided' ? '用户提供标准稿' : overview.source === 'reference' ? '标准示范音视频' : 'AI 综合全班还原' }} · 悬停单元格查看保留与剪除原话
           </span>
         </div>
         <div class="th-legend">
@@ -1075,6 +1200,119 @@ h1 {
   margin-top: 6px;
   font-size: 12px;
   color: #d97706;
+}
+.right-import-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ref-card {
+  background: #fafafa;
+  border: 1px solid #f0f0f3;
+  border-radius: 12px;
+  padding: 11px 13px;
+}
+.ref-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ref-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #18181b;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 1px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ref-drop {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 12px;
+  border: 1px dashed #d4d4d8;
+  border-radius: 9px;
+  background: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  color: #3f3f46;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.ref-drop:hover {
+  border-color: #18181b;
+}
+.ref-drop.disabled,
+.ref-replace.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+.ref-drop input,
+.ref-replace input {
+  display: none;
+}
+.ref-uploading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ref-up-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+}
+.ref-existing {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ref-info {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ref-fn {
+  font-size: 13px;
+  font-weight: 600;
+  color: #18181b;
+}
+.ref-meta {
+  font-size: 11px;
+  color: #71717a;
+}
+.ref-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ref-replace {
+  font-size: 12px;
+  color: #3f3f46;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 2px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.ref-player-wrap {
+  margin-top: 4px;
+}
+.ref-audio {
+  width: 100%;
+  height: 36px;
+}
+.ref-video {
+  width: 100%;
+  max-height: 220px;
+  border-radius: 8px;
+  background: #000;
 }
 
 /* 专业音轨列表 */

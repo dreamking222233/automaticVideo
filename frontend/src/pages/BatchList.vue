@@ -3,7 +3,7 @@ import { NButton, NEmpty, NInput, NPopconfirm, NProgress, useMessage } from 'nai
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, fmt, STATUS_TEXT, type BatchRow } from '../api'
-import { isIOS, isMobileDevice, stashPendingFiles } from '../mobile'
+import { isIOS, isMobileDevice, stashPendingFiles, stashPendingRefFile } from '../mobile'
 
 const router = useRouter()
 const message = useMessage()
@@ -11,6 +11,7 @@ const batches = ref<BatchRow[]>([])
 const disk = ref<{ disk_free: number; storage_used: number } | null>(null)
 const name = ref('')
 const script = ref('')
+const refFile = ref<File | null>(null)
 const creating = ref(false)
 const mobileMode = isMobileDevice() || isIOS()
 
@@ -51,10 +52,18 @@ async function load() {
   }
 }
 
+function onPickRef(ev: Event) {
+  const el = ev.target as HTMLInputElement
+  const f = el.files?.[0] ?? null
+  el.value = ''
+  if (f) refFile.value = f
+}
+
 async function create() {
   creating.value = true
   try {
     const snap = await api.createBatch(name.value, script.value)
+    stashPendingRefFile(refFile.value)
     router.push(`/batch/${snap.batch.id}`)
   } catch (e) {
     message.error((e as Error).message)
@@ -72,6 +81,7 @@ async function pickAndCreate(ev: Event) {
   try {
     const snap = await api.createBatch(name.value, script.value)
     stashPendingFiles(picked)
+    stashPendingRefFile(refFile.value)
     router.push(`/batch/${snap.batch.id}`)
   } catch (e) {
     message.error((e as Error).message)
@@ -146,9 +156,27 @@ onMounted(load)
           <NInput
             v-model:value="script"
             type="textarea"
-            :autosize="{ minRows: 5, maxRows: 10 }"
-            placeholder="不填时，系统会综合这批学生的朗读自动还原标准稿；学生姓名无需处理。"
+            :autosize="{ minRows: 4, maxRows: 8 }"
+            placeholder="不填时，系统会综合示范音频或全班朗读自动还原标准稿；学生姓名无需处理。"
           />
+        </div>
+
+        <div class="field">
+          <label class="field-label">标准示范音视频 <span class="opt">可选 · 保护道具声/拟声词</span></label>
+          <div v-if="refFile" class="ref-chosen">
+            <span class="ref-chosen-name">{{ refFile.name }}</span>
+            <span class="ref-chosen-size">{{ fmt.size(refFile.size) }}</span>
+            <button type="button" class="ref-clear" @click="refFile = null">移除</button>
+          </div>
+          <label v-else class="ref-pick">
+            <span>+ 上传老师示范录音或视频（.m4a / .mp3 / .mov）</span>
+            <input
+              type="file"
+              accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.ogg,.flac,.caf,.mov,.mp4,.m4v"
+              :disabled="creating"
+              @change="onPickRef"
+            />
+          </label>
         </div>
 
         <label class="pick-create" :class="{ disabled: creating }">
@@ -424,6 +452,60 @@ h2 {
 }
 .pick-create input {
   display: none;
+}
+.ref-pick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px dashed #d4d4d8;
+  background: #fafafa;
+  color: #3f3f46;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.ref-pick:hover {
+  border-color: #18181b;
+  background: #f4f4f5;
+}
+.ref-pick input {
+  display: none;
+}
+.ref-chosen {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #f4f4f5;
+  font-size: 12px;
+}
+.ref-chosen-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: #18181b;
+}
+.ref-chosen-size {
+  color: #71717a;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.ref-clear {
+  border: none;
+  background: #ffffff;
+  color: #e11d48;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 .empty-box {

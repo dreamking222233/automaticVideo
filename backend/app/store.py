@@ -105,6 +105,11 @@ def batch_dir(bid: str) -> Path:
     return BATCHES / bid
 
 
+def ref_dir(bid: str) -> Path:
+    """标准示范音视频及其分析结果目录。"""
+    return BATCHES / bid / "ref"
+
+
 # ---------- 视频 ----------
 def add_video(bid: str, filename: str, vid: str | None = None) -> dict:
     vid, now = vid or uuid.uuid4().hex[:10], time.time()
@@ -191,7 +196,7 @@ INTERMEDIATE = ("source", "audio.wav", "preview.mp4")
 
 
 def clean_intermediate(bid: str) -> int:
-    """删掉原片副本、音频、预览小样（含云端 COS 对应中间文件），只留成片。返回释放的字节数。"""
+    """删掉原片副本、音频、预览小样及示范媒体原件（含云端 COS 对应中间文件），只留成片与分析数据。返回释放的字节数。"""
     freed = 0
     cos_keys: list[str] = []
     for v in list_videos(bid):
@@ -207,6 +212,20 @@ def clean_intermediate(bid: str) -> int:
             for key, size in cos_store.remove_meta(vdir, [src_name, "preview.mp4"]):
                 cos_keys.append(key)
                 if Path(key).name not in removed_local:
+                    freed += size
+    rdir = ref_dir(bid)
+    if rdir.exists():
+        removed_ref: set[str] = set()
+        for f in rdir.iterdir():
+            if f.is_file() and (f.name == "audio.wav" or f.stem == "source"):
+                freed += f.stat().st_size
+                removed_ref.add(f.name)
+                f.unlink()
+        if cos_store.enabled():
+            ref_src_names = [k for k in cos_store.read_meta(rdir) if Path(k).stem == "source"]
+            for key, size in cos_store.remove_meta(rdir, ref_src_names):
+                cos_keys.append(key)
+                if Path(key).name not in removed_ref:
                     freed += size
     if cos_keys:
         threading.Thread(target=cos_store.delete_keys, args=(cos_keys,), daemon=True).start()

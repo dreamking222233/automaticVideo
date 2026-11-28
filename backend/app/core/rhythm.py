@@ -50,6 +50,30 @@ def batch_norms(all_gaps: list[list[Gap]]) -> dict[int, float]:
     return {pos: median(v) for pos, v in by_pos.items() if len(v) >= MIN_SAMPLES}
 
 
-def unit_targets(gaps: list[Gap], norms: dict[int, float]) -> dict[int, float]:
-    """片段编号 → 该片段之后（到下一个保留片段之间）的正常停顿"""
-    return {g.unit_before: norms[g.pos] for g in gaps if g.unit_before != g.unit_after and g.pos in norms}
+def unit_targets(
+    gaps: list[Gap],
+    norms: dict[int, float],
+    pos_margins: dict[int, float] | None = None,
+) -> tuple[dict[int, float], dict[int, float]]:
+    """片段编号 → (该片段之后的正常停顿, 该片段停顿容忍度)"""
+    targets: dict[int, float] = {}
+    margins: dict[int, float] = {}
+    pos_margins = pos_margins or {}
+    for g in gaps:
+        if g.unit_before == g.unit_after:
+            continue
+        pos = g.pos
+        if pos not in norms:
+            # 容忍学生个别单字口误造成的 1 字边界偏移：若邻域存在 >= 0.8s 的显著句间停顿基准则沿用
+            cand = max(
+                ((p, norms[p]) for p in (pos - 1, pos + 1) if p in norms and norms[p] >= 0.8),
+                key=lambda x: x[1],
+                default=None,
+            )
+            if cand is None:
+                continue
+            pos = cand[0]
+        targets[g.unit_before] = norms[pos]
+        if pos in pos_margins:
+            margins[g.unit_before] = pos_margins[pos]
+    return targets, margins

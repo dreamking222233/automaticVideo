@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { NButton, NProgress, NSpace, NSwitch, NTag, NTooltip, useMessage } from 'naive-ui'
+import { NButton, NPopconfirm, NProgress, NSpace, NSwitch, NTag, NTooltip, useMessage } from 'naive-ui'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, fmt, type BladeInfo, type Snapshot, type VideoDetail } from '../api'
@@ -19,9 +19,12 @@ const skipCuts = ref(true)
 const now = ref(0)
 const saving = ref(false)
 const filterMode = ref<'all' | 'dropped' | 'kept' | 'edited'>('all')
-const activeBlade = ref<number | null>(null)
+const bladeFilter = ref<'all' | 'active' | 'reverted'>('all')
+const mobileTab = ref<'blades' | 'units'>('blades')
+const activeBlade = ref<string | null>(null)
 
 let raf = 0
+let stopAtTime: number | null = null
 let source: EventSource | null = null
 
 const video = computed(() => detail.value?.video)
@@ -35,17 +38,28 @@ const trimPct = computed(() => {
   if (!raw || !outDuration.value) return 0
   return Math.max(0, Math.round(((raw - outDuration.value) / raw) * 100))
 })
-const editedCount = computed(() => detail.value?.decisions.filter((d) => d.edited).length ?? 0)
+const editedCount = computed(() => detail.value?.video.decision_summary?.edited ?? 0)
 const keptCount = computed(() => detail.value?.decisions.filter((d) => d.keep).length ?? 0)
 const droppedCount = computed(() => detail.value?.decisions.filter((d) => !d.keep).length ?? 0)
 
-const bladeByBefore = computed(() => new Map((detail.value?.blades ?? []).map((b) => [b.unit_before, b])))
-const bladeByAfter = computed(() => new Map((detail.value?.blades ?? []).map((b) => [b.unit_after, b])))
-const unitBladeIndex = computed(() => {
-  const map = new Map<number, number>()
-  for (const b of detail.value?.blades ?? []) {
+const activeBlades = computed(() => (detail.value?.blades ?? []).filter((b) => !b.reverted))
+const revertedBlades = computed(() => (detail.value?.blades ?? []).filter((b) => b.reverted))
+const middleActiveCount = computed(() => activeBlades.value.filter((b) => !b.edge).length)
+
+const visibleBlades = computed(() => {
+  const list = detail.value?.blades ?? []
+  if (bladeFilter.value === 'active') return list.filter((b) => !b.reverted)
+  if (bladeFilter.value === 'reverted') return list.filter((b) => b.reverted)
+  return list
+})
+
+const bladeByBefore = computed(() => new Map(activeBlades.value.filter((b) => !b.edge).map((b) => [b.unit_before, b])))
+const bladeByAfter = computed(() => new Map(activeBlades.value.filter((b) => !b.edge).map((b) => [b.unit_after, b])))
+const unitBladeId = computed(() => {
+  const map = new Map<number, string>()
+  for (const b of activeBlades.value) {
     for (const du of b.dropped_units) {
-      map.set(du.id, b.index)
+      map.set(du.id, b.id)
     }
   }
   return map
@@ -68,7 +82,10 @@ function tick() {
   const d = detail.value
   if (el && d) {
     now.value = el.currentTime
-    if (skipCuts.value && !el.paused && d.spans.length) {
+    if (stopAtTime !== null && !el.paused && el.currentTime >= stopAtTime) {
+      el.pause()
+      stopAtTime = null
+    } else if (skipCuts.value && !el.paused && d.spans.length) {
       const t = el.currentTime
       const inside = d.spans.find((s) => t >= s.start - 0.01 && t < s.end)
       if (!inside) {
@@ -81,9 +98,10 @@ function tick() {
   raf = requestAnimationFrame(tick)
 }
 
-function seek(t: number, autoPlay = true) {
+function seek(t: number, autoPlay = true, clearStop = true) {
   const el = player.value
   if (!el) return
+  if (clearStop) stopAtTime = null
   el.currentTime = Math.max(0, t)
   if (autoPlay) el.play()
 }
@@ -93,10 +111,22 @@ function playFromStart() {
   if (d?.spans.length) seek(skipCuts.value ? d.spans[0].start : 0)
 }
 
-function previewBlade(b: BladeInfo, forceOriginal = false) {
-  activeBlade.value = b.index
-  skipCuts.value = !forceOriginal
-  seek(Math.max(0, b.cut_start - 1.8), true)
+function previewSplice(b: BladeInfo) {
+  activeBlade.value = b.id
+  stopAtTime = null
+  skipCuts.value = true
+  seek(Math.max(0, b.cut_start - 1.5), true, false)
+  nextTick(() => {
+    document.getElementById(`unit-${b.unit_before}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  })
+}
+
+function playCutOriginal(b: BladeInfo) {
+  activeBlade.value = b.id
+  skipCuts.value = false
+  const dur = detail.value?.info.duration ?? b.cut_end + 1
+  stopAtTime = Math.min(dur, b.cut_end + 0.6)
+  seek(Math.max(0, b.cut_start - 0.6), true, false)
   nextTick(() => {
     document.getElementById(`unit-${b.unit_before}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   })
@@ -105,7 +135,7 @@ function previewBlade(b: BladeInfo, forceOriginal = false) {
 async function toggle(unitId: number, keep: boolean) {
   saving.value = true
   try {
-    detail.value = await api.editDecisions(props.id, { [unitId]: keep })
+    detail.value = await api.editDecisions(props.id, { keep: { [unitId]: keep } })
   } catch (e) {
     message.error((e as Error).message)
   } finally {
@@ -113,10 +143,49 @@ async function toggle(unitId: number, keep: boolean) {
   }
 }
 
+async function applyBladeAction(b: BladeInfo) {
+  const payload = b.reverted ? b.redo_payload : b.undo_payload
+  if (!payload || saving.value) return
+  saving.value = true
+  try {
+    detail.value = await api.editDecisions(props.id, payload)
+    message.success(b.reverted ? '已恢复此刀剪辑' : `已撤销，恢复原片 ${b.cut_duration}s（点底部「重新导出」生效）`)
+  } catch (e) {
+    message.error((e as Error).message)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function resetAllEdits() {
+  if (saving.value) return
+  saving.value = true
+  try {
+    detail.value = await api.editDecisions(props.id, { reset_all: true })
+    message.success('已恢复 AI 默认剪辑')
+  } catch (e) {
+    message.error((e as Error).message)
+  } finally {
+    saving.value = false
+  }
+}
+
+function bladeHeading(b: BladeInfo): string {
+  if (b.edge === 'head') return '片头修剪'
+  if (b.edge === 'tail') return '片尾修剪'
+  if (b.index != null) return `第 ${b.index} 刀`
+  return b.kind === '收紧停顿' ? '停顿收紧' : '内容剪除'
+}
+
+function bladeKindLabel(b: BladeInfo): string {
+  if (b.edge) return '首尾留白'
+  return b.kind === '收紧停顿' ? '停顿收紧' : '内容剪除'
+}
+
 async function rerender() {
   try {
     await api.render(props.id)
-    message.info('开始重新导出')
+    message.info('已开始重新导出成片')
   } catch (e) {
     message.error((e as Error).message)
   }
@@ -132,14 +201,14 @@ onMounted(async () => {
 
   const bladeQuery = Number(route.query.blade)
   if (bladeQuery && detail.value.blades.length) {
-    const found = detail.value.blades.find((b) => b.index === bladeQuery)
+    const found = detail.value.blades.find((b) => !b.reverted && b.index === bladeQuery)
     if (found) {
-      activeBlade.value = found.index
+      activeBlade.value = found.id
       await nextTick()
       if (player.value) {
         player.value.currentTime = Math.max(0, found.cut_start - 1.5)
       }
-      document.getElementById(`blade-card-${found.index}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      document.getElementById(`blade-card-${found.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       document.getElementById(`unit-${found.unit_before}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }
   }
@@ -170,7 +239,7 @@ onBeforeUnmount(() => {
             <template v-if="detail.info.width">{{ detail.info.width }}×{{ detail.info.height }} · {{ detail.info.fps }}fps · </template>
             {{ fmt.dur(detail.info.duration) }} → <strong>{{ fmt.dur(outDuration) }}</strong>
             <template v-if="trimPct > 0"> (-{{ trimPct }}%)</template>
-            · {{ detail.blades.length }} 处刀口 · {{ keptCount }} 留 / {{ droppedCount }} 剪
+            · {{ middleActiveCount }} 处刀口 · {{ keptCount }} 留 / {{ droppedCount }} 剪
           </span>
           <NTag v-if="editedCount" size="small" :bordered="false" round>已微调 {{ editedCount }} 处</NTag>
         </div>
@@ -182,6 +251,10 @@ onBeforeUnmount(() => {
           <NProgress type="line" :percentage="Math.round(video.progress * 100)" :height="4" style="width: 140px" />
         </template>
         <span v-else-if="video.stale" class="stale-tip">已调整，待重新导出</span>
+        <NPopconfirm v-if="editedCount" @positive-click="resetAllEdits">
+          <template #trigger><NButton size="small" quaternary :disabled="saving || video.status === 'working'">恢复 AI 默认</NButton></template>
+          撤销全部手动调整并恢复 AI 原本的剪辑结果？
+        </NPopconfirm>
         <NButton type="primary" :disabled="video.status === 'working' || !video.has_source" @click="rerender">
           {{ video.has_output ? '重新导出成片' : '导出成片' }}
         </NButton>
@@ -192,8 +265,18 @@ onBeforeUnmount(() => {
       </NSpace>
     </header>
 
+    <!-- 移动端面板切换（默认优先展示已剪刀口，方便直接撤销） -->
+    <div class="mobile-tabs">
+      <button type="button" :class="{ active: mobileTab === 'blades' }" @click="mobileTab = 'blades'">
+        剪辑刀口（{{ detail.blades.length }}）
+      </button>
+      <button type="button" :class="{ active: mobileTab === 'units' }" @click="mobileTab = 'units'">
+        逐句台词（{{ detail.units.length }}）
+      </button>
+    </div>
+
     <!-- 左右双栏精修区 -->
-    <div class="cols">
+    <div class="cols" :class="{ 'has-sticky': video.stale || video.status === 'working' }">
       <!-- 左侧：播放器 + 双轨时间轴 + 刀口拆解 -->
       <div class="left-col">
         <section class="studio-card player-card">
@@ -203,7 +286,7 @@ onBeforeUnmount(() => {
           <div class="ctl-bar">
             <div class="ctl-left">
               <NButton size="small" @click="playFromStart">从头播放</NButton>
-              <NSwitch v-model:value="skipCuts" size="small" />
+              <NSwitch v-model:value="skipCuts" size="small" @update:value="() => (stopAtTime = null)" />
               <span class="skip-label">{{ skipCuts ? '预览成片（跳过切口）' : '看原片（不跳过）' }}</span>
             </div>
             <span class="clock-text">{{ fmt.clock(now) }} / {{ fmt.clock(detail.info.duration) }}</span>
@@ -221,15 +304,15 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div class="track-flags" v-if="detail.blades.length">
+            <div class="track-flags" v-if="activeBlades.some((b) => !b.edge)">
               <button
-                v-for="b in detail.blades"
-                :key="'f' + b.index"
+                v-for="b in activeBlades.filter((x) => !x.edge)"
+                :key="'f' + b.id"
                 type="button"
                 class="flag-btn"
-                :class="{ pause: b.kind === '收紧停顿', active: activeBlade === b.index }"
+                :class="{ pause: b.kind === '收紧停顿', active: activeBlade === b.id }"
                 :style="{ left: (((b.cut_start + b.cut_end) / 2) / detail.info.duration) * 100 + '%' }"
-                @click="previewBlade(b)"
+                @click="previewSplice(b)"
               >
                 {{ b.index }}
               </button>
@@ -268,9 +351,9 @@ onBeforeUnmount(() => {
               @click="seek((($event as MouseEvent).offsetX / ($event.currentTarget as HTMLElement).clientWidth) * detail.info.duration)"
             >
               <div
-                v-if="detail.head_trim > 0"
+                v-if="detail.head_trim > 0 && detail.spans.length"
                 class="s-trim"
-                :style="{ left: '0%', width: (detail.spans[0]?.start / detail.info.duration) * 100 + '%' }"
+                :style="{ left: '0%', width: (detail.spans[0].start / detail.info.duration) * 100 + '%' }"
               />
               <div
                 v-for="(s, i) in detail.spans"
@@ -279,15 +362,15 @@ onBeforeUnmount(() => {
                 :style="{ left: (s.start / detail.info.duration) * 100 + '%', width: ((s.end - s.start) / detail.info.duration) * 100 + '%' }"
               />
               <div
-                v-for="b in detail.blades"
-                :key="'sb' + b.index"
+                v-for="b in activeBlades.filter((x) => !x.edge)"
+                :key="'sb' + b.id"
                 class="s-cut"
-                :class="{ pause: b.kind === '收紧停顿', active: activeBlade === b.index }"
+                :class="{ pause: b.kind === '收紧停顿', active: activeBlade === b.id }"
                 :style="{
                   left: (b.cut_start / detail.info.duration) * 100 + '%',
                   width: Math.max(0.5, ((b.cut_end - b.cut_start) / detail.info.duration) * 100) + '%',
                 }"
-                @click.stop="previewBlade(b)"
+                @click.stop="previewSplice(b)"
               />
               <div
                 v-if="detail.tail_trim > 0 && detail.spans.length"
@@ -302,36 +385,51 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 刀口拆解 -->
-        <section class="studio-card blades-panel">
+        <!-- 刀口拆解与一键撤销清单 -->
+        <section class="studio-card blades-panel" :class="{ 'mobile-hide': mobileTab !== 'blades' }">
           <div class="bp-head">
-            <h2>刀口拆解</h2>
-            <span class="muted">共 {{ detail.blades.length }} 处 · 片头 -{{ detail.head_trim }}s / 片尾 -{{ detail.tail_trim }}s</span>
+            <div>
+              <h2>刀口清单</h2>
+              <span class="muted">生效 {{ activeBlades.length }} · 已撤销 {{ revertedBlades.length }} · 首 -{{ detail.head_trim }}s / 尾 -{{ detail.tail_trim }}s</span>
+            </div>
+            <div v-if="revertedBlades.length" class="segmented">
+              <button type="button" :class="{ active: bladeFilter === 'all' }" @click="bladeFilter = 'all'">全部</button>
+              <button type="button" :class="{ active: bladeFilter === 'active' }" @click="bladeFilter = 'active'">已剪</button>
+              <button type="button" :class="{ active: bladeFilter === 'reverted' }" @click="bladeFilter = 'reverted'">已撤销</button>
+            </div>
           </div>
 
-          <div v-if="!detail.blades.length" class="no-blades">
-            全程一遍顺畅读完，仅修剪片头与片尾留白。
+          <div v-if="!visibleBlades.length" class="no-blades">
+            {{ detail.blades.length ? '当前筛选下没有刀口。' : '全程一遍顺畅完成，没有剪掉任何中间画面与停顿。' }}
           </div>
 
           <div v-else class="blades-list">
             <div
-              v-for="b in detail.blades"
-              :id="`blade-card-${b.index}`"
-              :key="b.index"
+              v-for="b in visibleBlades"
+              :id="`blade-card-${b.id}`"
+              :key="b.id"
               class="blade-card"
-              :class="{ active: activeBlade === b.index }"
+              :class="{ active: activeBlade === b.id, reverted: b.reverted }"
             >
               <div class="bc-head">
                 <div class="bc-title">
-                  <i class="bc-dot" :class="{ pause: b.kind === '收紧停顿' }" />
-                  <span class="bc-idx">第 {{ b.index }} 刀</span>
-                  <span class="bc-kind">{{ b.kind === '收紧停顿' ? '停顿收紧' : '内容剪除' }}</span>
-                  <span class="bc-time">{{ fmt.clock(b.cut_start) }} → {{ fmt.clock(b.cut_end) }} (-{{ b.cut_duration }}s)</span>
+                  <i class="bc-dot" :class="{ pause: b.kind === '收紧停顿', edge: !!b.edge, reverted: b.reverted }" />
+                  <span class="bc-idx">{{ bladeHeading(b) }}</span>
+                  <span class="bc-kind">{{ bladeKindLabel(b) }}</span>
+                  <span v-if="b.reverted" class="reverted-pill">已撤销 · 已保留</span>
+                  <span class="bc-time">{{ fmt.clock(b.cut_start) }} → {{ fmt.clock(b.cut_end) }} ({{ b.reverted ? '+' : '-' }}{{ b.cut_duration }}s)</span>
                 </div>
                 <div class="bc-actions">
-                  <NButton size="tiny" type="primary" @click="previewBlade(b, false)">▶ 试听衔接</NButton>
-                  <NButton v-if="b.dropped_units.length" size="tiny" quaternary @click="previewBlade(b, true)">
-                    原片
+                  <NButton v-if="!b.reverted && !b.edge" size="tiny" quaternary @click="previewSplice(b)">▶ 试听衔接</NButton>
+                  <NButton size="tiny" quaternary @click="playCutOriginal(b)">▶ 听被剪原片</NButton>
+                  <NButton
+                    v-if="b.reverted ? b.redo_payload : b.undo_payload"
+                    size="tiny"
+                    :type="b.reverted ? 'default' : 'primary'"
+                    :disabled="saving"
+                    @click="applyBladeAction(b)"
+                  >
+                    {{ b.reverted ? '恢复剪除' : '↩ 撤销此刀' }}
                   </NButton>
                 </div>
               </div>
@@ -339,12 +437,13 @@ onBeforeUnmount(() => {
               <div class="bc-meta">
                 <span>成片 {{ fmt.clock(b.out_time) }}</span>
                 <span v-if="b.kind === '收紧停顿' && b.pause_before != null">
-                  停顿 {{ b.pause_before }}s → {{ b.pause_after }}s
+                  {{ b.reverted ? `保留原停顿 ${b.pause_before}s` : `停顿 ${b.pause_before}s → ${b.pause_after}s` }}
                 </span>
-                <span v-else-if="b.pause_after != null">
+                <span v-else-if="!b.edge && b.pause_after != null">
                   接缝留白 {{ b.pause_after }}s
                 </span>
-                <span v-if="b.norm != null">全班正常 {{ b.norm }}s</span>
+                <span v-if="b.norm != null">基准 {{ b.norm }}s</span>
+                <span v-if="b.has_sound_nearby" class="sound-note">旁有非静音声音</span>
               </div>
 
               <div v-if="b.dropped_units.length" class="bc-dropped">
@@ -363,7 +462,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 右侧：分段控制 + 干净分割线片段流 -->
-      <section class="studio-card right-col">
+      <section class="studio-card right-col" :class="{ 'mobile-hide': mobileTab !== 'units' }">
         <div class="right-head">
           <h2>逐段决策明细</h2>
           <div class="segmented">
@@ -398,8 +497,8 @@ onBeforeUnmount(() => {
                 cut: !keepOf.get(u.id)?.keep,
                 other: !u.is_main,
                 active: currentUnit === u.id,
-                'in-cut-zone': !keepOf.get(u.id)?.keep && unitBladeIndex.has(u.id),
-                'highlight-blade': activeBlade != null && unitBladeIndex.get(u.id) === activeBlade,
+                'in-cut-zone': !keepOf.get(u.id)?.keep && unitBladeId.has(u.id),
+                'highlight-blade': activeBlade != null && unitBladeId.get(u.id) === activeBlade,
               }"
             >
               <NSwitch
@@ -434,27 +533,50 @@ onBeforeUnmount(() => {
               class="cut-divider"
               :class="{
                 pause: bladeByBefore.get(u.id)!.kind === '收紧停顿',
-                active: activeBlade === bladeByBefore.get(u.id)!.index,
+                active: activeBlade === bladeByBefore.get(u.id)!.id,
               }"
-              @click="previewBlade(bladeByBefore.get(u.id)!)"
+              @click="previewSplice(bladeByBefore.get(u.id)!)"
             >
               <template v-if="bladeByBefore.get(u.id)!.kind === '收紧停顿'">
                 <span>
                   第 {{ bladeByBefore.get(u.id)!.index }} 刀 · 停顿收紧 {{ bladeByBefore.get(u.id)!.pause_before }}s → {{ bladeByBefore.get(u.id)!.pause_after }}s
-                  <template v-if="bladeByBefore.get(u.id)!.norm != null">（全班正常 {{ bladeByBefore.get(u.id)!.norm }}s）</template>
+                  <template v-if="bladeByBefore.get(u.id)!.norm != null">（基准 {{ bladeByBefore.get(u.id)!.norm }}s）</template>
                 </span>
-                <span class="cd-play">▶ 试听</span>
+                <span class="cd-actions" @click.stop>
+                  <button type="button" class="cd-mini-btn" @click="playCutOriginal(bladeByBefore.get(u.id)!)">▶ 听原片</button>
+                  <button type="button" class="cd-mini-btn undo" :disabled="saving" @click="applyBladeAction(bladeByBefore.get(u.id)!)">↩ 撤销</button>
+                </span>
               </template>
               <template v-else>
                 <span>
                   第 {{ bladeByBefore.get(u.id)!.index }} 刀切出（{{ fmt.clock(bladeByBefore.get(u.id)!.cut_start) }}）· 下方 {{ bladeByBefore.get(u.id)!.dropped_units.length }} 段减 {{ bladeByBefore.get(u.id)!.cut_duration }}s
                 </span>
-                <span class="cd-play">▶ 试听衔接</span>
+                <span class="cd-actions" @click.stop>
+                  <button type="button" class="cd-mini-btn" @click="previewSplice(bladeByBefore.get(u.id)!)">▶ 试听</button>
+                  <button type="button" class="cd-mini-btn undo" :disabled="saving" @click="applyBladeAction(bladeByBefore.get(u.id)!)">↩ 撤销</button>
+                </span>
               </template>
             </div>
           </template>
         </div>
       </section>
+    </div>
+
+    <!-- 底部常驻重导出栏：修改刀口后无需返回顶部即可直接生成最新成片 -->
+    <div v-if="video.stale || video.status === 'working'" class="sticky-export-bar">
+      <div v-if="video.status === 'working'" class="seb-working">
+        <span class="seb-title">{{ video.stage }}（{{ Math.round(video.progress * 100) }}%）</span>
+        <NProgress type="line" :percentage="Math.round(video.progress * 100)" :height="4" :show-indicator="false" style="flex: 1" />
+      </div>
+      <template v-else>
+        <div class="seb-info">
+          <strong>已调整 {{ editedCount }} 处刀口</strong>
+          <span>预计成片 {{ fmt.dur(outDuration) }}，导出后可存入相册</span>
+        </div>
+        <button type="button" class="seb-btn" :disabled="!video.has_source" @click="rerender">
+          保存并重新导出成片
+        </button>
+      </template>
     </div>
 
     <AlbumSaveModal v-model:show="showAlbumModal" :batch-id="video.batch_id" :video-id="id" />
@@ -721,7 +843,9 @@ h1 {
 .bp-head {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
   margin-bottom: 12px;
 }
 .bp-head h2,
@@ -734,6 +858,34 @@ h1 {
 .bp-head span {
   font-size: 12px;
 }
+.mobile-tabs {
+  display: none;
+  background: #ececef;
+  padding: 3px;
+  border-radius: 12px;
+  gap: 3px;
+  margin-bottom: 12px;
+}
+.mobile-tabs button {
+  flex: 1;
+  border: none;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #71717a;
+  cursor: pointer;
+}
+.mobile-tabs button.active {
+  background: #ffffff;
+  color: #18181b;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+.cols.has-sticky {
+  padding-bottom: 72px;
+}
 .no-blades {
   font-size: 13px;
   color: #71717a;
@@ -745,7 +897,7 @@ h1 {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 30vh;
+  max-height: 36vh;
   overflow-y: auto;
 }
 .blade-card {
@@ -754,8 +906,14 @@ h1 {
   padding: 10px 13px;
   transition: all 0.15s;
 }
+.blade-card.reverted {
+  opacity: 0.72;
+  background: #fafafa;
+  border: 1px dashed #d4d4d8;
+}
 .blade-card.active {
   background: #ffffff;
+  opacity: 1;
   box-shadow: inset 0 0 0 1.5px #18181b;
 }
 .bc-head {
@@ -780,6 +938,12 @@ h1 {
 .bc-dot.pause {
   background: #d97706;
 }
+.bc-dot.edge {
+  background: #71717a;
+}
+.bc-dot.reverted {
+  background: #a1a1aa;
+}
 .bc-idx {
   font-size: 13px;
   font-weight: 600;
@@ -788,6 +952,18 @@ h1 {
 .bc-kind {
   font-size: 12px;
   color: #71717a;
+}
+.reverted-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: #52525b;
+  background: #e4e4e7;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.sound-note {
+  color: #b45309;
+  font-weight: 500;
 }
 .bc-time {
   font-size: 12px;
@@ -1004,9 +1180,93 @@ h1 {
 .cut-divider.active {
   box-shadow: inset 0 0 0 1px currentColor;
 }
-.cd-play {
-  font-weight: 600;
+.cd-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   white-space: nowrap;
+}
+.cd-mini-btn {
+  border: none;
+  background: rgba(255, 255, 255, 0.85);
+  color: #18181b;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.cd-mini-btn.undo {
+  background: #18181b;
+  color: #ffffff;
+}
+.cd-mini-btn:disabled {
+  opacity: 0.5;
+}
+.sticky-export-bar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 60;
+  width: min(680px, calc(100vw - 24px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  border-radius: 16px;
+  background: rgba(24, 24, 27, 0.94);
+  backdrop-filter: saturate(180%) blur(16px);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  color: #ffffff;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+.seb-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.seb-info strong {
+  font-size: 13px;
+  color: #ffffff;
+}
+.seb-info span {
+  font-size: 11px;
+  color: #d4d4d8;
+}
+.seb-working {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+.seb-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: #ffffff;
+  white-space: nowrap;
+}
+.seb-btn {
+  border: none;
+  background: #ffffff;
+  color: #18181b;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s;
+}
+.seb-btn:hover {
+  background: #f4f4f5;
+}
+.seb-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .cut-rejoin {
   margin: 4px 0 6px;
@@ -1025,6 +1285,15 @@ h1 {
   .left-col {
     position: static;
   }
+  .mobile-tabs {
+    display: flex;
+  }
+  .mobile-hide {
+    display: none;
+  }
+  .blades-list {
+    max-height: none;
+  }
 }
 @media (max-width: 768px) {
   h1 {
@@ -1032,8 +1301,12 @@ h1 {
   }
   .player-card,
   .blades-panel,
-  .units-panel {
+  .right-col {
     padding: 14px 14px;
+  }
+  .sticky-export-bar {
+    flex-wrap: wrap;
+    padding: 10px 14px;
   }
   .flag-btn {
     width: 24px;

@@ -10,21 +10,26 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 import threading
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from typing import Callable
 
 import soundfile as sf
 
 from . import store
 from .core import decide as decide_mod
+from .core import reference as ref_mod
 from .core import render, rhythm, script_align, script_infer
-from .core.cutlist import Energy, plan_cuts
+from .core.cutlist import Energy, default_edge_trims, plan_cuts
 from .core.units import Unit, build_units
 from .providers import cos_store, volc_asr
+
+logger = logging.getLogger("koubo.pipeline")
 
 io_pool = ThreadPoolExecutor(8, thread_name_prefix="koubo-io")
 ffmpeg_sem = threading.Semaphore(2)  # 同时最多 2 个轻量 ffmpeg 任务
@@ -51,11 +56,21 @@ def load_units(v: dict) -> list[Unit]:
     return build_units(volc_asr.normalize(raw))
 
 
-def load_decisions(v: dict) -> list[dict]:
+def load_decision_doc(v: dict) -> dict:
+    """读取完整决策文档（含片段去留、已撤销停顿、首尾保留标记），兼容旧版格式。"""
     d = store.read_json(store.video_dir(v) / "decision.json")
     if d is None:
         raise PipelineError("还没有剪辑决策")
-    return d["decisions"]
+    return {
+        "decisions": d.get("decisions", []),
+        "keep_pauses": [[int(p[0]), int(p[1])] for p in d.get("keep_pauses", []) if isinstance(p, (list, tuple)) and len(p) == 2],
+        "keep_head": bool(d.get("keep_head", False)),
+        "keep_tail": bool(d.get("keep_tail", False)),
+    }
+
+
+def load_decisions(v: dict) -> list[dict]:
+    return load_decision_doc(v)["decisions"]
 
 
 def load_script(bid: str) -> dict:
@@ -64,6 +79,25 @@ def load_script(bid: str) -> dict:
 
 def load_norms(bid: str) -> dict[int, float]:
     return {int(k): v for k, v in store.read_json(store.batch_dir(bid) / "norms.json", {}).items()}
+
+
+def load_pos_margins(bid: str) -> dict[int, float]:
+    return {int(k): float(v) for k, v in store.read_json(store.batch_dir(bid) / "margins.json", {}).items()}
+
+
+def load_reference_meta(bid: str) -> dict | None:
+    return store.read_json(store.ref_dir(bid) / "meta.json")
+
+
+def load_reference_profile(bid: str) -> dict | None:
+    return store.read_json(store.ref_dir(bid) / "profile.json")
+
+
+def reference_source_path(bid: str, meta: dict | None = None) -> Path | None:
+    meta = meta or load_reference_meta(bid)
+    if not meta or not meta.get("ext"):
+        return None
+    return store.ref_dir(bid) / f"source{meta['ext']}"
 
 
 def _ffmpeg(args: list) -> None:
@@ -128,6 +162,64 @@ def _preview(v: dict) -> None:
         traceback.print_exc()
 
 
+def _prepare_reference(bid: str) -> tuple[list[Unit], dict] | None:
+    """准备标准示范音视频：从 COS 拉取（若仅在云端）、提取 16kHz 音频并调用豆包转写。"""
+    rdir = store.ref_dir(bid)
+    meta = load_reference_meta(bid)
+    if not meta:
+        return None
+    src = reference_source_path(bid, meta)
+    if src is None:
+        return None
+    try:
+        if not src.exists():
+            cos_key = cos_store.has_file(rdir, src.name)
+            if cos_key:
+                meta["status"] = "working"
+                meta["stage"] = "拉取示范文件"
+                store.write_json(rdir / "meta.json", meta)
+                cos_store.pull_to_local(cos_key, src)
+        if not src.exists():
+            raise PipelineError("标准示范文件不存在（可能已被清理）")
+
+        if not meta.get("duration") or meta.get("audio_index") is None:
+            pinfo = ref_mod.probe_audio(src)
+            meta.update(pinfo)
+            store.write_json(rdir / "meta.json", meta)
+
+        wav_path = rdir / "audio.wav"
+        if not wav_path.exists():
+            meta["status"] = "working"
+            meta["stage"] = "提取示范音频"
+            store.write_json(rdir / "meta.json", meta)
+            with ffmpeg_sem:
+                tmp = rdir / "audio.tmp.wav"
+                _ffmpeg(["-i", src, "-map", f"0:{meta['audio_index']}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", tmp])
+                tmp.replace(wav_path)
+
+        asr_path = rdir / "asr.json"
+        raw_asr = store.read_json(asr_path)
+        if raw_asr is None:
+            meta["status"] = "working"
+            meta["stage"] = "转写标准示范"
+            store.write_json(rdir / "meta.json", meta)
+            raw_asr = volc_asr.transcribe_raw(wav_path)
+            store.write_json(asr_path, raw_asr)
+
+        ref_units = ref_mod.extract_ref_units(raw_asr)
+        meta["status"] = "done"
+        meta["stage"] = "已分析"
+        meta["error"] = ""
+        store.write_json(rdir / "meta.json", meta)
+        return ref_units, meta
+    except Exception as e:
+        meta["status"] = "error"
+        meta["stage"] = "分析失败"
+        meta["error"] = str(e)[:300]
+        store.write_json(rdir / "meta.json", meta)
+        raise PipelineError(f"标准示范分析失败：{e}") from e
+
+
 def _transcribe(v: dict) -> None:
     d = store.video_dir(v)
     if (d / "asr.json").exists():
@@ -136,30 +228,72 @@ def _transcribe(v: dict) -> None:
     store.write_json(d / "asr.json", volc_asr.transcribe_raw(d / "audio.wav"))
 
 
-def _decide(v: dict, sentences: list[str], force: bool) -> None:
+def _decide(
+    v: dict,
+    sentences: list[str],
+    force: bool,
+    sentence_notes: dict[int, str] | None = None,
+) -> None:
     d = store.video_dir(v)
     if (d / "decision.json").exists() and not force:
         return
     store.update_video(v["id"], stage="AI 判断剪辑点")
-    decisions, _usage = decide_mod.decide(load_units(v), sentences)
-    store.write_json(d / "decision.json", {"decisions": decisions})
+    decisions, _usage = decide_mod.decide(load_units(v), sentences, sentence_notes=sentence_notes)
+    store.write_json(
+        d / "decision.json",
+        {"decisions": decisions, "keep_pauses": [], "keep_head": False, "keep_tail": False},
+    )
 
 
-def plan_video(v: dict, norms: dict[int, float], script_clean: str) -> None:
-    """根据「保留哪些片段」和整批节奏基准，生成这条视频的剪辑表"""
+def plan_video(
+    v: dict,
+    norms: dict[int, float],
+    script_clean: str,
+    pos_margins: dict[int, float] | None = None,
+) -> None:
+    """根据「保留哪些片段、已撤销刀口及整批/示范节奏基准」，生成这条视频的剪辑表"""
     d = store.video_dir(v)
+    if not (d / "audio.wav").exists():
+        raise PipelineError("音频缓存已被清理，无法重新算刀")
     units = load_units(v)
-    keep = [x["keep"] for x in load_decisions(v)]
+    doc = load_decision_doc(v)
+    keep = [x["keep"] for x in doc["decisions"]]
+    keep_pauses = {(int(a), int(b)) for a, b in doc["keep_pauses"]}
+    keep_head = doc["keep_head"]
+    keep_tail = doc["keep_tail"]
+
     gaps = rhythm.video_gaps(units, keep, script_clean)
     x, _ = sf.read(str(d / "audio.wav"), dtype="float32")
     info = store.read_json(d / "info.json")
-    spans, pauses = plan_cuts(units, keep, Energy.from_audio(x), info["duration"],
-                              pause_norms=rhythm.unit_targets(gaps, norms))
-    store.write_json(d / "cutlist.json", {"spans": spans, "pauses": pauses})
+    if pos_margins is None:
+        pos_margins = load_pos_margins(v["batch_id"])
+    targets, margins = rhythm.unit_targets(gaps, norms, pos_margins)
+    energy = Energy.from_audio(x)
+    spans, pauses = plan_cuts(
+        units,
+        keep,
+        energy,
+        info["duration"],
+        pause_norms=targets,
+        pause_margins=margins,
+        keep_pauses=keep_pauses,
+        keep_head=keep_head,
+        keep_tail=keep_tail,
+    )
+    head_def, tail_def = default_edge_trims(units, keep, energy, info["duration"])
+    store.write_json(
+        d / "cutlist.json",
+        {"spans": spans, "pauses": pauses, "head_default": head_def, "tail_default": tail_def},
+    )
     # 成片是否过期：拿现在的剪辑表和导出成片时用的那份比（改了又改回来就不算过期）
-    stale = int((d / "output.mp4").exists() and store.read_json(d / "rendered.json") != spans)
-    store.update_video(v["id"], stale=stale, cuts=max(0, len(spans) - 1),
-                       out_duration=round(sum(s["end"] - s["start"] for s in spans), 2))
+    has_out = (d / "output.mp4").exists() or bool(cos_store.has_file(d, "output.mp4"))
+    stale = int(has_out and store.read_json(d / "rendered.json") != spans)
+    store.update_video(
+        v["id"],
+        stale=stale,
+        cuts=max(0, len(spans) - 1),
+        out_duration=round(sum(s["end"] - s["start"] for s in spans), 2),
+    )
 
 
 def render_video(v: dict, force: bool = False) -> None:
@@ -232,6 +366,8 @@ def _run_batch(bid: str, force: bool) -> None:
             raise PipelineError("这个批次里还没有视频")
         store.update_batch(bid, status="running", message="准备视频、语音转文字")
         previews: list[Future] = []
+        has_ref = load_reference_meta(bid) is not None
+        ref_future: Future | None = io_pool.submit(_prepare_reference, bid) if has_ref else None
 
         def phase_a(v: dict) -> None:
             _prepare(v)
@@ -243,13 +379,23 @@ def _run_batch(bid: str, force: bool) -> None:
         if not ok:
             raise PipelineError("所有视频都处理失败了，请看每条视频的错误信息")
 
-        store.update_batch(bid, message="整批分析：整理稿子")
+        ref_res: tuple[list[Unit], dict] | None = ref_future.result() if ref_future is not None else None
+
+        store.update_batch(bid, message="整批分析：整理稿子" + ("（结合示范）" if ref_res else ""))
         batch = store.get_batch(bid)
         script_file = store.batch_dir(bid) / "script.json"
         provided = batch["script_text"].strip()
         prev = store.read_json(script_file)
         if provided:
             script = {"sentences": split_script(provided), "source": "provided"}
+        elif ref_res is not None:
+            ref_units, ref_meta = ref_res
+            ref_ts = ref_meta.get("uploaded_at")
+            if prev and prev.get("source") == "reference" and prev.get("ref_ts") == ref_ts and not force:
+                script = prev
+            else:
+                sentences, _ = ref_mod.infer_script_from_reference(ref_units, [load_units(v) for v in ok])
+                script = {"sentences": sentences, "source": "reference", "ref_ts": ref_ts, "n_videos": len(ok)}
         elif prev and prev.get("source") == "inferred" and prev.get("n_videos") == len(ok) and not force:
             script = prev
         else:
@@ -260,15 +406,36 @@ def _run_batch(bid: str, force: bool) -> None:
         script_changed = prev is None or prev.get("sentences") != script["sentences"]
         store.write_json(script_file, script)
 
+        ref_profile: dict | None = None
+        sentence_notes: dict[int, str] | None = None
+        if ref_res is not None:
+            ref_units, ref_meta = ref_res
+            rdir = store.ref_dir(bid)
+            prof_path = rdir / "profile.json"
+            prev_prof = store.read_json(prof_path)
+            if prev_prof and not script_changed and not force and prev_prof.get("ref_ts") == ref_meta.get("uploaded_at"):
+                ref_profile = prev_prof
+            else:
+                ref_audio, _ = sf.read(str(rdir / "audio.wav"), dtype="float32")
+                ref_profile = ref_mod.analyze_reference_profile(ref_units, ref_audio, script["sentences"])
+                ref_profile["ref_ts"] = ref_meta.get("uploaded_at")
+                store.write_json(prof_path, ref_profile)
+            ref_meta["anchors_count"] = len(ref_profile.get("sound_anchors") or [])
+            store.write_json(rdir / "meta.json", ref_meta)
+            sentence_notes = {int(k): v for k, v in (ref_profile.get("sentence_notes") or {}).items()}
+            store.touch_batch(bid)
+
         store.update_batch(bid, message="AI 逐条判断剪辑点")
-        ok = _each(ok, lambda v: _decide(v, script["sentences"], force or script_changed))
+        ok = _each(ok, lambda v: _decide(v, script["sentences"], force or script_changed, sentence_notes))
 
         store.update_batch(bid, message="整批分析：统计节奏、生成剪辑表")
         script_clean = script_align.clean("".join(script["sentences"]))
         all_gaps = [rhythm.video_gaps(load_units(v), [x["keep"] for x in load_decisions(v)], script_clean) for v in ok]
-        norms = rhythm.batch_norms(all_gaps)
+        student_norms = rhythm.batch_norms(all_gaps)
+        norms, pos_margins = ref_mod.merge_norms_with_reference(student_norms, ref_profile)
         store.write_json(store.batch_dir(bid) / "norms.json", {str(k): v for k, v in norms.items()})
-        ok = _each(ok, lambda v: plan_video(v, norms, script_clean), parallel=False)
+        store.write_json(store.batch_dir(bid) / "margins.json", {str(k): v for k, v in pos_margins.items()})
+        ok = _each(ok, lambda v: plan_video(v, norms, script_clean, pos_margins=pos_margins), parallel=False)
 
         store.update_batch(bid, message="导出成片")
         for v in ok:
@@ -299,25 +466,95 @@ def is_running(bid: str) -> bool:
     return bid in _running
 
 
-def apply_edit(vid: str, keep: dict[int, bool]) -> None:
-    """人工修改某些片段的保留/剪掉，并立刻重算剪辑表（不重新导出）"""
+def can_edit_video(v: dict) -> tuple[bool, str]:
+    """判断单条视频当前是否可进行交互微调/撤销操作（同批其他条导出时不阻塞已分析完的视频）。"""
+    vid = v["id"]
+    with _lock:
+        if vid in _rendering:
+            return False, "这条视频正在导出中，请稍候"
+        batch_busy = v["batch_id"] in _running
+    if v["status"] == "working":
+        return False, "这条视频正在处理或排队导出中，请稍候"
+    d = store.video_dir(v)
+    if batch_busy and not (d / "cutlist.json").exists():
+        return False, "整批分析尚未完成，请等待分析结束"
+    if not (d / "decision.json").exists():
+        return False, "还没有生成剪辑决策"
+    return True, ""
+
+
+def apply_edit(
+    vid: str,
+    keep: dict[int, bool] | None = None,
+    *,
+    patch_pauses: dict[str, bool] | None = None,
+    keep_head: bool | None = None,
+    keep_tail: bool | None = None,
+    reset_all: bool = False,
+) -> None:
+    """人工修改片段保留状态，或按刀撤销/恢复停顿收紧及片头片尾修剪，并立刻重算剪辑表（不重新导出）"""
     v = store.get_video(vid)
-    decisions = load_decisions(v)
-    for d in decisions:
-        if d["id"] in keep and d["keep"] != keep[d["id"]]:
-            d.setdefault("ai_keep", d["keep"])  # 记住 AI 原本的判断；改回原样就不算「已手动修改」
-            d["keep"] = keep[d["id"]]
-            d["edited"] = d["keep"] != d["ai_keep"]
-    store.write_json(store.video_dir(v) / "decision.json", {"decisions": decisions})
+    if v is None:
+        raise PipelineError("视频不存在")
+    doc = load_decision_doc(v)
+    decisions = doc["decisions"]
+
+    if reset_all:
+        for d in decisions:
+            if "ai_keep" in d:
+                d["keep"] = d["ai_keep"]
+            d["edited"] = False
+        doc["keep_pauses"] = []
+        doc["keep_head"] = False
+        doc["keep_tail"] = False
+    else:
+        if keep:
+            for d in decisions:
+                if d["id"] in keep and d["keep"] != keep[d["id"]]:
+                    d.setdefault("ai_keep", d["keep"])  # 记住 AI 原本的判断；改回原样就不算「已手动修改」
+                    d["keep"] = keep[d["id"]]
+                    d["edited"] = d["keep"] != d["ai_keep"]
+        if patch_pauses:
+            pause_set = {f"{int(a)}:{int(b)}" for a, b in doc["keep_pauses"]}
+            for raw_k, revert in patch_pauses.items():
+                parts = str(raw_k).split(":")
+                if len(parts) != 2:
+                    continue
+                try:
+                    pair_key = f"{int(parts[0])}:{int(parts[1])}"
+                except ValueError:
+                    continue
+                if revert:
+                    pause_set.add(pair_key)
+                else:
+                    pause_set.discard(pair_key)
+            doc["keep_pauses"] = sorted(
+                ([int(x) for x in k.split(":")] for k in pause_set),
+                key=lambda x: (x[0], x[1]),
+            )
+        if keep_head is not None:
+            doc["keep_head"] = bool(keep_head)
+        if keep_tail is not None:
+            doc["keep_tail"] = bool(keep_tail)
+
+    store.write_json(store.video_dir(v) / "decision.json", doc)
     script = load_script(v["batch_id"])
-    plan_video(v, load_norms(v["batch_id"]), script_align.clean("".join(script["sentences"])))
+    plan_video(
+        v,
+        load_norms(v["batch_id"]),
+        script_align.clean("".join(script["sentences"])),
+    )
 
 
 def start_render(vid: str) -> None:
     v = store.get_video(vid)
+    if v is None:
+        raise PipelineError("视频不存在")
     with _lock:
-        if vid in _rendering or v["batch_id"] in _running:
-            raise PipelineError("这条视频正在处理中")
+        if vid in _rendering:
+            raise PipelineError("这条视频正在导出中")
+        if v["batch_id"] in _running and (v["status"] == "working" or not (store.video_dir(v) / "cutlist.json").exists()):
+            raise PipelineError("这条视频或整批分析正在处理中")
         _rendering.add(vid)
 
     def run() -> None:

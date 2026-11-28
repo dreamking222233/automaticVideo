@@ -32,10 +32,35 @@ export interface VideoView {
   decision_summary: DecisionSummary
 }
 
+export interface ReferenceAnchor {
+  pos: number
+  gap: number
+  has_event: boolean
+  event_dur: number
+  sentence_idx: number | null
+  snippet: string
+}
+
+export interface ReferenceInfo {
+  filename: string
+  ext: string
+  size: number
+  duration: number | null
+  status: string
+  stage: string
+  error: string
+  has_media: boolean
+  has_asr: boolean
+  anchors_count: number
+  anchors: ReferenceAnchor[]
+  uploaded_at: number | null
+}
+
 export interface Snapshot {
   batch: { id: string; name: string; script_text: string; status: string; message: string; created_at: number }
   running: boolean
   script: { sentences: string[]; source: string }
+  reference: ReferenceInfo | null
   videos: VideoView[]
 }
 
@@ -66,8 +91,19 @@ export interface DroppedUnit {
   reason: string
   note: string
 }
+export interface EditDecisionsIn {
+  keep?: Record<number, boolean>
+  patch_pauses?: Record<string, boolean>
+  keep_head?: boolean
+  keep_tail?: boolean
+  reset_all?: boolean
+}
 export interface BladeInfo {
-  index: number
+  id: string
+  index: number | null
+  edge: '' | 'head' | 'tail'
+  reverted: boolean
+  has_sound_nearby?: boolean
   cut_start: number
   cut_end: number
   cut_duration: number
@@ -79,12 +115,17 @@ export interface BladeInfo {
   unit_before: number
   unit_after: number
   dropped_units: DroppedUnit[]
+  undo_payload: EditDecisionsIn | null
+  redo_payload: EditDecisionsIn | null
 }
 export interface VideoDetail {
   video: VideoView
   info: { duration: number; fps: number; width?: number; height?: number; hdr?: boolean }
   units: Unit[]
   decisions: Decision[]
+  keep_pauses: [number, number][]
+  keep_head: boolean
+  keep_tail: boolean
   spans: Span[]
   pauses: Pause[]
   blades: BladeInfo[]
@@ -142,8 +183,9 @@ export const api = {
   overview: (id: string) => request<Overview>('GET', `/api/batches/${id}/overview`),
   video: (id: string) => request<VideoDetail>('GET', `/api/videos/${id}`),
   deleteVideo: (id: string) => request<{ ok: boolean }>('DELETE', `/api/videos/${id}`),
-  editDecisions: (id: string, keep: Record<number, boolean>) =>
-    request<VideoDetail>('PUT', `/api/videos/${id}/decisions`, { keep }),
+  deleteReference: (batchId: string) => request<{ ok: boolean }>('DELETE', `/api/batches/${batchId}/reference`),
+  editDecisions: (id: string, payload: EditDecisionsIn) =>
+    request<VideoDetail>('PUT', `/api/videos/${id}/decisions`, payload),
   render: (id: string) => request<VideoView>('POST', `/api/videos/${id}/render`),
   exportUrls: (batchId: string, vid = '') =>
     request<{ batch_name: string; items: ExportUrlItem[] }>(
@@ -157,10 +199,10 @@ type CosInitResp =
   | { mode: 'cos_put'; vid: string; key: string; put_url: string }
   | { mode: 'cos_multipart'; vid: string; key: string; upload_id: string; part_size: number; part_urls: string[] }
 
-function uploadLocal(batchId: string, file: File, onProgress: (p: number) => void): Promise<VideoView> {
+function uploadLocal<T>(url: string, file: File, onProgress: (p: number) => void): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', `/api/batches/${batchId}/videos`)
+    xhr.open('POST', url)
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total)
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) return resolve(JSON.parse(xhr.responseText))
@@ -323,43 +365,48 @@ function runMultipartViaScheduler(
   })
 }
 
-/** 上传一个文件（优先走 COS 全局并发调度 + 多域名分片直传），onProgress 回调 0~1 */
-export async function uploadVideo(batchId: string, file: File, onProgress: (p: number) => void): Promise<VideoView> {
-  const init = await request<CosInitResp>('POST', `/api/batches/${batchId}/videos/cos-init`, {
+/** 通用媒体直传助手（COS 全局并发调度 + 本地上传回退），用于学生视频与标准示范音视频 */
+async function uploadMediaViaCos<T>(
+  basePath: string,
+  file: File,
+  onProgress: (p: number) => void,
+  extraComplete: (init: Extract<CosInitResp, { mode: 'cos_put' | 'cos_multipart' }>) => Record<string, unknown>,
+): Promise<T> {
+  const init = await request<CosInitResp>('POST', `${basePath}/cos-init`, {
     filename: file.name,
     size: file.size,
   })
   if (init.mode === 'local') {
-    return uploadLocal(batchId, file, onProgress)
+    return uploadLocal<T>(basePath, file, onProgress)
   }
   if (init.mode === 'cos_put') {
     await putBlobWithRetry(init.put_url, file, (loaded) => {
       onProgress(file.size > 0 ? Math.min(0.98, loaded / file.size) : 0.98)
     })
-    const video = await request<VideoView>('POST', `/api/batches/${batchId}/videos/cos-complete`, {
-      vid: init.vid,
+    const res = await request<T>('POST', `${basePath}/cos-complete`, {
+      ...extraComplete(init),
       filename: file.name,
       key: init.key,
       size: file.size,
     })
     onProgress(1)
-    return video
+    return res
   }
 
   let completed: { part_number: number; etag: string }[]
   try {
     completed = await runMultipartViaScheduler(init, file, onProgress)
   } catch (e) {
-    request('POST', `/api/batches/${batchId}/videos/cos-abort`, {
-      vid: init.vid,
+    request('POST', `${basePath}/cos-abort`, {
+      ...extraComplete(init),
       key: init.key,
       upload_id: init.upload_id,
     }).catch(() => {})
     throw e
   }
 
-  const video = await request<VideoView>('POST', `/api/batches/${batchId}/videos/cos-complete`, {
-    vid: init.vid,
+  const res = await request<T>('POST', `${basePath}/cos-complete`, {
+    ...extraComplete(init),
     filename: file.name,
     key: init.key,
     size: file.size,
@@ -367,7 +414,27 @@ export async function uploadVideo(batchId: string, file: File, onProgress: (p: n
     parts: completed,
   })
   onProgress(1)
-  return video
+  return res
+}
+
+/** 上传一个学生视频（优先走 COS 全局并发调度 + 多域名分片直传），onProgress 回调 0~1 */
+export async function uploadVideo(batchId: string, file: File, onProgress: (p: number) => void): Promise<VideoView> {
+  return uploadMediaViaCos<VideoView>(
+    `/api/batches/${batchId}/videos`,
+    file,
+    onProgress,
+    (init) => ({ vid: init.vid }),
+  )
+}
+
+/** 上传批次的标准示范音视频，onProgress 回调 0~1 */
+export async function uploadReference(batchId: string, file: File, onProgress: (p: number) => void): Promise<ReferenceInfo> {
+  return uploadMediaViaCos<ReferenceInfo>(
+    `/api/batches/${batchId}/reference`,
+    file,
+    onProgress,
+    () => ({}),
+  )
 }
 
 export const fmt = {
