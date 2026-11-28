@@ -40,5 +40,11 @@ def render_for_script(units: list[Unit]) -> str:
 
 def infer_script(batch_units: list[list[Unit]]) -> tuple[list[str], dict]:
     parts = [f"===== 第 {i + 1} 个学生 =====\n{render_for_script(us)}" for i, us in enumerate(batch_units)]
-    out, usage = ark_llm.chat_json(SYSTEM, "\n\n".join(parts), SCHEMA, schema_name="script")
+    out, usage = ark_llm.chat_json(
+        SYSTEM,
+        "\n\n".join(parts),
+        SCHEMA,
+        schema_name="script",
+        reasoning_effort="medium",
+    )
     return [s.strip() for s in out["sentences"] if s.strip()], usage

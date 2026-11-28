@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NEmpty, NInput, NPopconfirm, NProgress, useMessage } from 'naive-ui'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, fmt, STATUS_TEXT, type BatchRow } from '../api'
 import { isIOS, isMobileDevice, stashPendingFiles, stashPendingRefFile } from '../mobile'
@@ -100,7 +100,22 @@ async function remove(b: BatchRow) {
   }
 }
 
-onMounted(load)
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    load()
+  }
+}
+
+onMounted(() => {
+  load()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('online', load)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('online', load)
+})
 </script>
 
 <template>

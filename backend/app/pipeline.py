@@ -143,9 +143,9 @@ def _preview(v: dict) -> None:
         chain.append("format=yuv420p")
         with ffmpeg_sem:
             tmp = d / "preview.tmp.mp4"
-            _ffmpeg(["-i", store.source_path(v), "-map", "0:v:0", "-map", f"0:{info['audio_index']}",
-                     "-vf", ",".join(chain), "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
-                     "-g", info["fps"], "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", tmp])
+            _ffmpeg(["-threads", "2", "-i", store.source_path(v), "-map", "0:v:0", "-map", f"0:{info['audio_index']}",
+                     "-vf", ",".join(chain), "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
+                     "-threads", "2", "-g", info["fps"], "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", tmp])
             tmp.replace(d / "preview.mp4")
         if cos_store.enabled():
             try:

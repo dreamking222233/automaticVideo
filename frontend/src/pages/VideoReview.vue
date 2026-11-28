@@ -23,9 +23,14 @@ const bladeFilter = ref<'all' | 'active' | 'reverted'>('all')
 const mobileTab = ref<'blades' | 'units'>('blades')
 const activeBlade = ref<string | null>(null)
 
+const reconnecting = ref(false)
 let raf = 0
 let stopAtTime: number | null = null
 let source: EventSource | null = null
+let unmounted = false
+let reconnectTimer: number | null = null
+let syncing = false
+let wasWorking = false
 
 const video = computed(() => detail.value?.video)
 const keepOf = computed(() => new Map(detail.value?.decisions.map((d) => [d.id, d]) ?? []))
@@ -184,16 +189,104 @@ function bladeKindLabel(b: BladeInfo): string {
 
 async function rerender() {
   try {
-    await api.render(props.id)
-    message.info('已开始重新导出成片')
+    const v = await api.render(props.id)
+    if (detail.value) {
+      detail.value.video = v
+      wasWorking = v.status === 'working'
+    }
+    message.info('已交由云端重新导出，期间可锁屏或切回微信')
   } catch (e) {
     message.error((e as Error).message)
   }
 }
 
+function applyVideoStatus(v: VideoDetail['video']) {
+  const finished = wasWorking && v.status === 'done'
+  wasWorking = v.status === 'working'
+  if (detail.value) {
+    detail.value.video = v
+  }
+  if (finished) {
+    message.success('成片已重新导出完成，可存入手机相册')
+  }
+}
+
+function scheduleReconnect(batchId: string) {
+  if (unmounted || reconnectTimer !== null) return
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null
+    if (!unmounted && document.visibilityState === 'visible') {
+      syncOnWake()
+    } else if (!unmounted && !source) {
+      connectEvents(batchId)
+    }
+  }, 2500)
+}
+
+function connectEvents(batchId: string) {
+  if (unmounted) return
+  if (source) {
+    source.close()
+    source = null
+  }
+  const es = new EventSource(`/api/batches/${batchId}/events`)
+  source = es
+  es.onmessage = (e) => {
+    reconnecting.value = false
+    const v = (JSON.parse(e.data) as Snapshot).videos.find((x) => x.id === props.id)
+    if (v) applyVideoStatus(v)
+  }
+  es.onerror = () => {
+    // 手机锁屏或切回微信挂起后连接可能断开，等待唤醒或自动重连
+    es.close()
+    if (source === es) source = null
+    if (detail.value?.video.status === 'working') {
+      reconnecting.value = true
+    }
+    scheduleReconnect(batchId)
+  }
+}
+
+async function syncOnWake() {
+  if (unmounted || syncing) return
+  syncing = true
+  try {
+    const latest = await api.video(props.id)
+    const prevWorking = wasWorking
+    wasWorking = latest.video.status === 'working'
+    if (detail.value) {
+      // 原位更新信息与剪辑结果，避免中断当前 <video> 播放进度
+      detail.value = latest
+    }
+    reconnecting.value = false
+    if (prevWorking && latest.video.status === 'done') {
+      message.success('成片已重新导出完成，可存入手机相册')
+    }
+  } catch {
+    /* 切回前台静默重拉失败时不弹出干扰，交给后续重连 */
+  } finally {
+    syncing = false
+    const bid = detail.value?.video.batch_id
+    if (!unmounted && bid && (!source || source.readyState === EventSource.CLOSED)) {
+      connectEvents(bid)
+    }
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    syncOnWake()
+  }
+}
+
 onMounted(async () => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('pageshow', syncOnWake)
+  window.addEventListener('online', syncOnWake)
+
   try {
     detail.value = await api.video(props.id)
+    wasWorking = detail.value.video.status === 'working'
   } catch (e) {
     message.error((e as Error).message)
     return
@@ -213,17 +306,22 @@ onMounted(async () => {
     }
   }
 
-  source = new EventSource(`/api/batches/${detail.value.video.batch_id}/events`)
-  source.onmessage = (e) => {
-    const v = (JSON.parse(e.data) as Snapshot).videos.find((x) => x.id === props.id)
-    if (v && detail.value) detail.value.video = v
-  }
+  connectEvents(detail.value.video.batch_id)
   raf = requestAnimationFrame(tick)
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
   cancelAnimationFrame(raf)
   source?.close()
+  source = null
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('pageshow', syncOnWake)
+  window.removeEventListener('online', syncOnWake)
 })
 </script>
 
@@ -565,8 +663,20 @@ onBeforeUnmount(() => {
     <!-- 底部常驻重导出栏：修改刀口后无需返回顶部即可直接生成最新成片 -->
     <div v-if="video.stale || video.status === 'working'" class="sticky-export-bar">
       <div v-if="video.status === 'working'" class="seb-working">
-        <span class="seb-title">{{ video.stage }}（{{ Math.round(video.progress * 100) }}%）</span>
-        <NProgress type="line" :percentage="Math.round(video.progress * 100)" :height="4" :show-indicator="false" style="flex: 1" />
+        <div class="seb-work-top">
+          <span class="seb-title">{{ video.stage }}（{{ Math.round(video.progress * 100) }}%）</span>
+          <span class="seb-sub">
+            {{ reconnecting ? '正在同步最新进度…' : '云端导出中，可锁屏或切回微信' }}
+          </span>
+        </div>
+        <NProgress
+          type="line"
+          :percentage="Math.round(video.progress * 100)"
+          :height="4"
+          :show-indicator="false"
+          color="#ffffff"
+          rail-color="rgba(255,255,255,0.22)"
+        />
       </div>
       <template v-else>
         <div class="seb-info">
@@ -1238,15 +1348,26 @@ h1 {
 }
 .seb-working {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  flex-direction: column;
+  gap: 6px;
   width: 100%;
+}
+.seb-work-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 .seb-title {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: #ffffff;
   white-space: nowrap;
+}
+.seb-sub {
+  font-size: 11px;
+  color: #d4d4d8;
 }
 .seb-btn {
   border: none;

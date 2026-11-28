@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from .. import config
 from ..providers import ark_llm
 from .units import Unit
 
@@ -80,7 +81,13 @@ def decide(
 ) -> tuple[list[dict], dict]:
     """→ (每个片段的决定 [{id, keep, reason, note}], 用量)。没被模型覆盖到的片段默认保留并标记。"""
     user = f"【稿子原文】\n{render_script(script, sentence_notes)}\n\n【片段列表】\n{render_units(units)}"
-    out, usage = ark_llm.chat_json(SYSTEM, user, SCHEMA, schema_name="decisions")
+    out, usage = ark_llm.chat_json(
+        SYSTEM,
+        user,
+        SCHEMA,
+        schema_name="decisions",
+        reasoning_effort=config.ARK_REASONING_EFFORT,
+    )
     decisions = [{"id": u.id, "keep": True, "reason": "保留", "note": "", "covered": False} for u in units]
     for seg in out["segments"]:
         for i in range(max(0, seg["from"]), min(len(units) - 1, seg["to"]) + 1):

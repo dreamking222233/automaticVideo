@@ -28,7 +28,12 @@ const showAlbumModal = ref(false)
 const albumVideoId = ref('')
 const mobileMode = isMobileDevice() || isIOS()
 const allowAlbumSave = computed(() => canShareVideoFiles() || isIOS())
+const reconnecting = ref(false)
 let source: EventSource | null = null
+let unmounted = false
+let reconnectTimer: number | null = null
+let syncing = false
+let wasRunning = false
 
 const busy = computed(() => !!snap.value?.running)
 const uploading = computed(() => uploads.value.some((u) => u.progress < 1 && !u.error))
@@ -231,18 +236,95 @@ const maxPauseNorm = computed(() => {
 })
 
 function apply(s: Snapshot) {
+  const finished = wasRunning && !s.running && s.batch.status === 'done'
+  wasRunning = !!s.running
   snap.value = s
+  const doneCount = s.videos.filter((v) => v.status === 'done').length
+  if (s.running) {
+    document.title = `处理中 (${doneCount}/${s.videos.length}) · ${s.batch.name}`
+  } else if (s.batch.status === 'done') {
+    document.title = `已完成 · ${s.batch.name}`
+  } else {
+    document.title = `${s.batch.name} · 智能口播剪辑`
+  }
   if (!scriptDirty.value) scriptDraft.value = s.batch.script_text
   // 若尚未产生任何剪辑结果，自动展开上传区便于导入视频
   if (!s.videos.some((v) => v.has_cutlist)) {
     showImportDrawer.value = true
   }
+  if (finished) {
+    message.success('本批视频已全部剪辑完成，可直接存入手机相册')
+  }
+}
+
+function scheduleReconnect() {
+  if (unmounted || reconnectTimer !== null) return
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null
+    if (!unmounted && document.visibilityState === 'visible') {
+      syncOnWake(true)
+    }
+  }, 2500)
 }
 
 function connect() {
-  source = new EventSource(`/api/batches/${props.id}/events`)
-  source.onmessage = (e) => apply(JSON.parse(e.data))
-  source.addEventListener('gone', () => router.replace('/'))
+  if (unmounted) return
+  if (source) {
+    source.close()
+    source = null
+  }
+  const es = new EventSource(`/api/batches/${props.id}/events`)
+  source = es
+  es.onmessage = (e) => {
+    reconnecting.value = false
+    apply(JSON.parse(e.data))
+  }
+  es.addEventListener('gone', () => {
+    es.close()
+    source = null
+    router.replace('/')
+  })
+  es.onerror = () => {
+    // iPhone 锁屏或切回微信时，系统会暂停并断开长连接；唤醒或回到页面时立即重拉并重连
+    es.close()
+    if (source === es) source = null
+    if (snap.value?.running) {
+      reconnecting.value = true
+    }
+    scheduleReconnect()
+  }
+}
+
+async function syncOnWake(silent = true) {
+  if (unmounted || syncing) return
+  syncing = true
+  try {
+    const latest = await api.batch(props.id)
+    apply(latest)
+    if (latest.videos.some((v) => v.has_cutlist)) {
+      api.overview(props.id).then((ov) => {
+        if (!unmounted) overview.value = ov
+      }).catch(() => {})
+    }
+    reconnecting.value = false
+  } catch (e) {
+    if (!silent) message.error((e as Error).message)
+  } finally {
+    syncing = false
+    if (!unmounted && (!source || source.readyState === EventSource.CLOSED)) {
+      connect()
+    }
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    syncOnWake(true)
+  }
+}
+
+function onWakeEvent() {
+  syncOnWake(true)
 }
 
 const overviewKey = computed(() =>
@@ -361,6 +443,9 @@ const start = (force = false) =>
   run(async () => {
     if (scriptDirty.value) await saveScript()
     apply(await api.startBatch(props.id, force))
+    if (mobileMode) {
+      message.info('已交由云端自动剪辑，现在可随时锁屏或切回微信')
+    }
   })
 const removeVideo = (v: VideoView) => run(() => api.deleteVideo(v.id), `已移除 ${v.filename}`)
 const clean = () => run(async () => message.success(`已清理，释放 ${fmt.size((await api.cleanBatch(props.id)).freed)}`))
@@ -375,6 +460,9 @@ function cellClass(status: string) {
 }
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('pageshow', onWakeEvent)
+  window.addEventListener('online', onWakeEvent)
   await run(async () => apply(await api.batch(props.id)))
   connect()
   const pending = consumePendingFiles()
@@ -389,7 +477,19 @@ onMounted(async () => {
     addFiles(pending)
   }
 })
-onBeforeUnmount(() => source?.close())
+onBeforeUnmount(() => {
+  unmounted = true
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  source?.close()
+  source = null
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('pageshow', onWakeEvent)
+  window.removeEventListener('online', onWakeEvent)
+  document.title = '智能口播剪辑'
+})
 </script>
 
 <template>
@@ -517,6 +617,15 @@ onBeforeUnmount(() => source?.close())
             会丢掉这一批里你手动调整过的保留/剪掉，重新判断每一条。语音转文字的结果会复用。
           </NPopconfirm>
         </div>
+      </div>
+
+      <!-- 云端后台运行提示：手机锁屏或切回微信不中断处理 -->
+      <div v-if="busy && !uploading" class="cloud-run-tip">
+        <i class="cloud-dot" />
+        <span class="cloud-text">
+          云端正在自动剪辑 · 现在可随时锁屏或切回微信，回到页面会自动同步最新进度（完成后即可存入相册）
+        </span>
+        <span v-if="reconnecting" class="cloud-sync-tag">正在同步最新进度…</span>
       </div>
 
       <!-- 展开区 A：还原后的标准稿 -->
@@ -1071,6 +1180,42 @@ h1 {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.cloud-run-tip {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 10px 22px;
+  border-top: 1px solid #f0f0f3;
+  background: #fafafa;
+  font-size: 12px;
+  color: #3f3f46;
+}
+.cloud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+  flex-shrink: 0;
+  animation: cloud-pulse 1.6s ease-in-out infinite;
+}
+.cloud-text {
+  line-height: 1.5;
+}
+.cloud-sync-tag {
+  margin-left: auto;
+  font-size: 11px;
+  color: #71717a;
+}
+@keyframes cloud-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .drawer-box {
@@ -1785,6 +1930,9 @@ h2 {
   .pipe-bar {
     padding: 12px 14px;
     gap: 12px;
+  }
+  .cloud-run-tip {
+    padding: 9px 14px;
   }
   .stepper {
     flex-wrap: nowrap;
