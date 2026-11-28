@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .. import config
 from ..providers import ark_llm, volc_asr
 from . import overview, rhythm, script_align
 from .cutlist import Energy
@@ -109,7 +110,7 @@ def infer_script_from_reference(
             "\n\n".join(parts),
             _REF_SCRIPT_SCHEMA,
             schema_name="ref_script",
-            reasoning_effort="medium",
+            reasoning_effort=config.ARK_REASONING_EFFORT,
         )
         sents = [s.strip() for s in out.get("sentences", []) if s and s.strip()]
         if sents:

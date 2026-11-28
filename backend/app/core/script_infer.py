@@ -1,6 +1,7 @@
 """整批分析的第一步：没有原稿时，综合同一批所有学生的转写，还原出稿子原文。"""
 from __future__ import annotations
 
+from .. import config
 from ..providers import ark_llm
 from .units import Unit
 
@@ -45,6 +46,6 @@ def infer_script(batch_units: list[list[Unit]]) -> tuple[list[str], dict]:
         "\n\n".join(parts),
         SCHEMA,
         schema_name="script",
-        reasoning_effort="medium",
+        reasoning_effort=config.ARK_REASONING_EFFORT,
     )
     return [s.strip() for s in out["sentences"] if s.strip()], usage
