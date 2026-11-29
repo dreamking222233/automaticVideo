@@ -269,6 +269,17 @@ def plan_video(
         pos_margins = load_pos_margins(v["batch_id"])
     targets, margins = rhythm.unit_targets(gaps, norms, pos_margins)
     energy = Energy.from_audio(x)
+    ref_profile = load_reference_profile(v["batch_id"])
+    head_lead = (
+        float(ref_profile["head_lead"])
+        if ref_profile and ref_profile.get("head_lead") is not None
+        else None
+    )
+    tail_lead = (
+        float(ref_profile["tail_lead"])
+        if ref_profile and ref_profile.get("tail_lead") is not None
+        else None
+    )
     spans, pauses = plan_cuts(
         units,
         keep,
@@ -279,8 +290,12 @@ def plan_video(
         keep_pauses=keep_pauses,
         keep_head=keep_head,
         keep_tail=keep_tail,
+        head_lead=head_lead,
+        tail_lead=tail_lead,
     )
-    head_def, tail_def = default_edge_trims(units, keep, energy, info["duration"])
+    head_def, tail_def = default_edge_trims(
+        units, keep, energy, info["duration"], head_lead=head_lead, tail_lead=tail_lead,
+    )
     store.write_json(
         d / "cutlist.json",
         {"spans": spans, "pauses": pauses, "head_default": head_def, "tail_default": tail_def},
@@ -413,7 +428,13 @@ def _run_batch(bid: str, force: bool) -> None:
             rdir = store.ref_dir(bid)
             prof_path = rdir / "profile.json"
             prev_prof = store.read_json(prof_path)
-            if prev_prof and not script_changed and not force and prev_prof.get("ref_ts") == ref_meta.get("uploaded_at"):
+            if (
+                prev_prof
+                and "head_lead" in prev_prof
+                and not script_changed
+                and not force
+                and prev_prof.get("ref_ts") == ref_meta.get("uploaded_at")
+            ):
                 ref_profile = prev_prof
             else:
                 ref_audio, _ = sf.read(str(rdir / "audio.wav"), dtype="float32")

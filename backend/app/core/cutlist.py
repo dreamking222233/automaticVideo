@@ -25,6 +25,10 @@ PAD_IN = 0.18
 PAD_HEAD = 0.32
 PAD_TAIL = 0.42
 SEARCH = 0.30  # 在识别给的时间附近多大范围内找真实的声音起止
+ACTION_HEAD_PAD = 1.0   # 开场道具/惊堂木前留足抬手动作画面
+ACTION_TAIL_PAD = 0.65  # 收尾道具/惊堂木后留足余音与收势动作
+EDGE_SNAP_HEAD = 0.85   # 若片头仅需裁掉 <= 0.85s 且前面无被剪废话，直接从 0.0 开始不碎切
+EDGE_SNAP_TAIL = 0.60   # 若片尾仅需裁掉 <= 0.60s 且后面无被剪废话，直接保留到片尾不碎切
 
 # 剧情动作提示词：句后大概率紧跟吹气、闻味、敲击或摇晃道具等非语音表演
 _ACTION_CUE_RE = re.compile(
@@ -123,6 +127,83 @@ OUT_SHARE = PAD_OUT / SPLICE_PAUSE  # 停顿里分给出点一侧的比例
 GUARD = 0.06  # 留白离相邻被剪声音至少这么远
 
 
+def _edge_bounds(
+    units: list[Unit],
+    kept: list[Unit],
+    energy: Energy,
+    duration: float,
+    *,
+    head_lead: float | None = None,
+    tail_lead: float | None = None,
+) -> tuple[float, float]:
+    """计算片头保留起点与片尾保留终点，兼顾开场/收尾惊堂木道具声及标准示范节奏。"""
+    first, last = kept[0], kept[-1]
+    prev_end = units[first.id - 1].end if first.id > 0 else 0.0
+    on0 = energy.onset(first.start, max(prev_end, first.start - SEARCH), first.start + SEARCH / 2)
+    search_lo = (prev_end + GUARD) if first.id > 0 else 0.0
+    room_bef0 = max(0.0, on0 - prev_end - GUARD)
+    default_start = max(search_lo, on0 - (min(PAD_HEAD, room_bef0) if first.id > 0 else PAD_HEAD))
+
+    # 1. 检测开场前的非静音事件（惊堂木拍桌、甩扇、敲击道具等），但不能跨过已剪除的老师/废话边界
+    head_events = energy.detect_events(search_lo, on0, pad_guard=0.04)
+    if head_events:
+        lookback = max(4.5, (head_lead or 0.0) + 1.5)
+        valid_head: list[tuple[float, float]] = []
+        next_anchor = on0
+        for ev_s, ev_e in reversed(head_events):
+            if ev_e < on0 - lookback:
+                break
+            if next_anchor - ev_e > 2.5 and valid_head:
+                break
+            if not valid_head and next_anchor - ev_e > lookback:
+                break
+            valid_head.append((ev_s, ev_e))
+            next_anchor = ev_s
+        if valid_head:
+            default_start = min(default_start, max(search_lo, valid_head[-1][0] - ACTION_HEAD_PAD))
+
+    # 2. 若老师标准示范在开场前保留了表演前奏/声响，按示范前奏时长兜底保护片头
+    if head_lead is not None and head_lead > PAD_HEAD:
+        default_start = min(default_start, max(search_lo, on0 - (head_lead + 0.5)))
+
+    # 3. 无前置废话且片头余量 <= EDGE_SNAP_HEAD 时，直接从 0.0 起播避免开场画面刚起就被切一刀
+    if first.id == 0 and default_start <= EDGE_SNAP_HEAD:
+        default_start = 0.0
+
+    has_after = last.id + 1 < len(units)
+    nxt = units[last.id + 1].start if has_after else duration
+    off_last = max(energy.offset(last.end, last.end - SEARCH / 2, min(nxt, last.end + SEARCH)), min(last.end, nxt))
+    search_hi = max(off_last, nxt - GUARD) if has_after else duration
+    room_aft = max(0.0, nxt - off_last - GUARD)
+    default_end = min(search_hi, off_last + (min(PAD_TAIL, room_aft) if has_after else PAD_TAIL))
+
+    # 4. 检测结尾后的非静音事件（收尾惊堂木、收扇、道具余音等）
+    tail_events = energy.detect_events(off_last, search_hi, pad_guard=0.04)
+    if tail_events:
+        lookahead = max(4.0, (tail_lead or 0.0) + 1.5)
+        valid_tail: list[tuple[float, float]] = []
+        prev_anchor = off_last
+        for ev_s, ev_e in tail_events:
+            if ev_s > off_last + lookahead:
+                break
+            if ev_s - prev_anchor > 2.5:
+                break
+            valid_tail.append((ev_s, ev_e))
+            prev_anchor = ev_e
+        if valid_tail:
+            default_end = max(default_end, min(search_hi, valid_tail[-1][1] + ACTION_TAIL_PAD))
+
+    # 5. 若老师标准示范在结尾后保留了收势余韵，按示范余韵时长兜底保护片尾
+    if tail_lead is not None and tail_lead > PAD_TAIL:
+        default_end = max(default_end, min(search_hi, off_last + tail_lead + 0.4))
+
+    # 6. 无后置废话且距离片尾 <= EDGE_SNAP_TAIL 时，直接保留到视频末尾
+    if not has_after and (duration - default_end) <= EDGE_SNAP_TAIL:
+        default_end = duration
+
+    return max(0.0, default_start), min(duration, default_end)
+
+
 def plan_cuts(
     units: list[Unit],
     keep: list[bool],
@@ -134,6 +215,8 @@ def plan_cuts(
     keep_pauses: set[tuple[int, int]] | None = None,
     keep_head: bool = False,
     keep_tail: bool = False,
+    head_lead: float | None = None,
+    tail_lead: float | None = None,
     tighten: bool = True,
     margin: float = MARGIN,
 ) -> tuple[list[dict], list[dict]]:
@@ -145,6 +228,7 @@ def plan_cuts(
     pause_margins: 片段编号 → 该片段停顿的额外容忍度（来自示范音效锚点）
     keep_pauses: 用户手动撤销了「收紧停顿」的边界集合 {(unit_before, unit_after)}
     keep_head / keep_tail: 是否保留完整片头 / 片尾（撤销首尾修剪）
+    head_lead / tail_lead: 示范音视频在首字前 / 末字后保留的前奏或余韵时长（秒）
     """
     kept = [u for u in units if keep[u.id]]
     if not kept:
@@ -170,9 +254,10 @@ def plan_cuts(
         prev_end = units[u.id - 1].end if u.id > 0 else 0.0
         return max(0.0, on - prev_end - GUARD)
 
-    first, last = kept[0], kept[-1]
-    on0 = onset(first)
-    default_start = max(0.0, on0 - min(PAD_HEAD, room_before(first, on0) if first.id > 0 else PAD_HEAD))
+    default_start, default_end = _edge_bounds(
+        units, kept, energy, duration, head_lead=head_lead, tail_lead=tail_lead,
+    )
+    first = kept[0]
     start = 0.0 if keep_head else default_start
     spans = [{"start": start, "end": 0.0, "unit_from": first.id, "unit_to": first.id}]
     pauses: list[dict] = []
@@ -263,8 +348,6 @@ def plan_cuts(
                        "before": None, "after": round(out_pad + in_pad, 2), "norm": norm})
         spans[-1]["end"] = off_p + out_pad
         spans.append({"start": on_n - in_pad, "end": 0.0, "unit_from": n.id, "unit_to": n.id})
-    off_last = offset(last)
-    default_end = min(duration, off_last + (min(PAD_TAIL, room_after(last, off_last)) if last.id + 1 < len(units) else PAD_TAIL))
     spans[-1]["end"] = duration if keep_tail else default_end
 
     merged: list[dict] = []
@@ -277,19 +360,20 @@ def plan_cuts(
     return merged, pauses
 
 
-def default_edge_trims(units: list[Unit], keep: list[bool], energy: Energy, duration: float) -> tuple[float, float]:
+def default_edge_trims(
+    units: list[Unit],
+    keep: list[bool],
+    energy: Energy,
+    duration: float,
+    *,
+    head_lead: float | None = None,
+    tail_lead: float | None = None,
+) -> tuple[float, float]:
     """计算首尾默认的空白修剪秒数 (head_trim, tail_trim)，供刀口列表展示与片头/片尾撤销使用。"""
     kept = [u for u in units if keep[u.id]]
     if not kept:
         return 0.0, 0.0
-    first, last = kept[0], kept[-1]
-    prev_end0 = units[first.id - 1].end if first.id > 0 else 0.0
-    on0 = energy.onset(first.start, max(prev_end0, first.start - SEARCH), first.start + SEARCH / 2)
-    room_bef0 = max(0.0, on0 - prev_end0 - GUARD)
-    default_start = max(0.0, on0 - (min(PAD_HEAD, room_bef0) if first.id > 0 else PAD_HEAD))
-
-    nxt_last = units[last.id + 1].start if last.id + 1 < len(units) else duration
-    off_last = max(energy.offset(last.end, last.end - SEARCH / 2, min(nxt_last, last.end + SEARCH)), min(last.end, nxt_last))
-    room_aft_last = max(0.0, nxt_last - off_last - GUARD)
-    default_end = min(duration, off_last + (min(PAD_TAIL, room_aft_last) if last.id + 1 < len(units) else PAD_TAIL))
+    default_start, default_end = _edge_bounds(
+        units, kept, energy, duration, head_lead=head_lead, tail_lead=tail_lead,
+    )
     return round(max(0.0, default_start), 3), round(max(0.0, duration - default_end), 3)

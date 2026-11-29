@@ -125,9 +125,17 @@ def analyze_reference_profile(
     audio_x: np.ndarray,
     sentences: list[str],
 ) -> dict:
-    """提取示范音视频的逐字节奏基准、道具/吹气声响锚点，以及句级 AI 提示信息。"""
+    """提取示范音视频的逐字节奏基准、首尾前奏余韵、道具/吹气声响锚点，以及句级 AI 提示信息。"""
     if not ref_units or not sentences:
-        return {"pause_norms": {}, "sound_anchors": [], "sentence_notes": {}}
+        return {
+            "pause_norms": {},
+            "sound_anchors": [],
+            "sentence_notes": {},
+            "head_lead": None,
+            "head_has_event": False,
+            "tail_lead": None,
+            "tail_has_event": False,
+        }
 
     script_clean = script_align.clean("".join(sentences))
     keep_all = [True] * len(ref_units)
@@ -143,10 +151,27 @@ def analyze_reference_profile(
         return next((i for i, (a, b) in enumerate(ranges) if a <= pos < b), max(0, len(ranges) - 1))
 
     energy = Energy.from_audio(audio_x)
+    ref_dur = len(audio_x) / 16000.0
     gap_by_unit = {g.unit_before: g for g in gaps if g.unit_before != g.unit_after}
 
     sound_anchors: list[dict] = []
     sent_hints: dict[int, list[str]] = {}
+
+    # 提取片头（0 -> 首词开口）与片尾（末词结束 -> 文件末尾）的道具声响/动作前奏锚点
+    head_gap = max(0.0, float(ref_units[0].start))
+    head_events = energy.detect_events(0.0, head_gap, pad_guard=0.04)
+    head_has_event = bool(head_events)
+    head_lead = round(head_gap, 3) if (head_has_event or head_gap >= 1.0) else None
+    if head_has_event:
+        sent_hints.setdefault(0, []).append(
+            f"示范在开场前保留了约 {head_gap:.1f}s 的道具/开场声响"
+        )
+
+    tail_gap = max(0.0, ref_dur - float(ref_units[-1].end))
+    tail_events = energy.detect_events(float(ref_units[-1].end), ref_dur, pad_guard=0.04)
+    tail_has_event = bool(tail_events)
+    tail_lead = round(tail_gap, 3) if (tail_has_event or tail_gap >= 0.8) else None
+
     for u_prev, u_next in zip(ref_units, ref_units[1:]):
         gap_dur = max(0.0, u_next.start - u_prev.end)
         if gap_dur < 0.5:
@@ -183,6 +208,10 @@ def analyze_reference_profile(
         "pause_norms": pause_norms,
         "sound_anchors": sound_anchors,
         "sentence_notes": sentence_notes,
+        "head_lead": head_lead,
+        "head_has_event": head_has_event,
+        "tail_lead": tail_lead,
+        "tail_has_event": tail_has_event,
     }
 
 
