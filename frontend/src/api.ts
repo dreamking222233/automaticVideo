@@ -59,6 +59,7 @@ export interface ReferenceInfo {
 export interface Snapshot {
   batch: { id: string; name: string; script_text: string; status: string; message: string; created_at: number }
   running: boolean
+  progress: number
   script: { sentences: string[]; source: string }
   reference: ReferenceInfo | null
   videos: VideoView[]
@@ -70,6 +71,7 @@ export interface BatchRow {
   status: string
   message: string
   created_at: number
+  progress: number
   video_count: number
   done_count: number
   size: number
@@ -224,14 +226,54 @@ function uploadLocal<T>(url: string, file: File, onProgress: (p: number) => void
   })
 }
 
+function isPageSuspended(): boolean {
+  const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+  return hidden || offline
+}
+
+/** 若用户临时切屏或网络离线，则挂起等待回到页面且联网后再续传，保留已传分片不重头再来 */
+function waitUntilVisibleAndOnline(): Promise<void> {
+  if (!isPageSuspended()) return Promise.resolve()
+  return new Promise((resolve) => {
+    const check = () => {
+      if (!isPageSuspended()) {
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', check)
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('online', check)
+          window.removeEventListener('pageshow', check)
+        }
+        setTimeout(resolve, 350)
+      }
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', check)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', check)
+      window.addEventListener('pageshow', check)
+    }
+  })
+}
+
 async function putBlobWithRetry(
   url: string,
   blob: Blob,
   onLoaded: (loaded: number) => void,
-  retries = 3,
+  retries = 5,
 ): Promise<string> {
   let lastErr: Error | null = null
-  for (let attempt = 0; attempt < retries; attempt++) {
+  let attempt = 0
+  let bgPauses = 0
+  while (attempt < retries) {
+    await waitUntilVisibleAndOnline()
+    let hiddenDuringRequest = false
+    const trackHide = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        hiddenDuringRequest = true
+      }
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', trackHide)
+    }
     try {
       return await new Promise<string>((resolve, reject) => {
         const xhr = new XMLHttpRequest()
@@ -248,13 +290,25 @@ async function putBlobWithRetry(
           }
         }
         xhr.onerror = () => reject(new Error('直传 COS 网络中断'))
+        xhr.onabort = () => reject(new Error('直传 COS 被系统挂起'))
         xhr.send(blob)
       })
     } catch (e) {
       lastErr = e as Error
       onLoaded(0)
-      if (attempt < retries - 1) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
+      // 手机锁屏/切微信引起的请求挂起不消耗正常重试额度，待回到前台自动接着传
+      if ((hiddenDuringRequest || isPageSuspended()) && bgPauses < 20) {
+        bgPauses++
+        await waitUntilVisibleAndOnline()
+        continue
+      }
+      attempt++
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 800 * attempt))
+      }
+    } finally {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', trackHide)
       }
     }
   }
@@ -278,8 +332,35 @@ interface MultipartJob {
 const GLOBAL_UPLOAD_SLOTS = 16
 const activeMultipartJobs: MultipartJob[] = []
 let activeUploadSlots = 0
+let wakeHookRegistered = false
+
+function scheduleResumeOnWake() {
+  if (wakeHookRegistered || typeof document === 'undefined') return
+  wakeHookRegistered = true
+  const onWake = () => {
+    if (!isPageSuspended()) {
+      wakeHookRegistered = false
+      document.removeEventListener('visibilitychange', onWake)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onWake)
+        window.removeEventListener('pageshow', onWake)
+      }
+      scheduleMultipartParts()
+    }
+  }
+  document.addEventListener('visibilitychange', onWake)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onWake)
+    window.addEventListener('pageshow', onWake)
+  }
+}
 
 function scheduleMultipartParts() {
+  // 页面处于后台或断网时不发新分片，等切回前台自动接着调度剩余未传分片
+  if (isPageSuspended()) {
+    scheduleResumeOnWake()
+    return
+  }
   // 按当前完成比例最低优先（Fair Scheduling），让多文件齐头并进而非前几个占满连接
   while (activeUploadSlots < GLOBAL_UPLOAD_SLOTS) {
     let pick: MultipartJob | null = null

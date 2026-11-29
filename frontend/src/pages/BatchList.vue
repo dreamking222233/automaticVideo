@@ -232,6 +232,7 @@ onBeforeUnmount(() => {
               <span class="status-pill">
                 <i class="status-dot" :class="statusDotClass(b.status)" />
                 {{ STATUS_TEXT[b.status] ?? b.status }}
+                <template v-if="b.status === 'running'"> {{ b.progress }}%</template>
               </span>
               <span v-if="b.message" class="br-msg">{{ b.message }}</span>
             </div>
@@ -277,7 +278,7 @@ onBeforeUnmount(() => {
           <div v-if="b.video_count > 0 && b.status === 'running'" class="br-progress">
             <NProgress
               type="line"
-              :percentage="Math.round((b.done_count / b.video_count) * 100)"
+              :percentage="b.progress"
               :height="3"
               color="#18181b"
               :show-indicator="false"

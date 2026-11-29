@@ -502,12 +502,16 @@ def snapshot(bid: str) -> dict | None:
     if b is None:
         return None
     script = pipeline.load_script(bid)
+    vs = store.list_videos(bid)
+    running = pipeline.is_running(bid)
+    progress = pipeline.compute_batch_progress(b, vs, running=running, has_script=bool(script.get("sentences")))
     return {
         "batch": {k: b[k] for k in ("id", "name", "script_text", "status", "message", "created_at")},
-        "running": pipeline.is_running(bid),
+        "running": running,
+        "progress": progress,
         "script": script,
         "reference": _reference_view(bid),
-        "videos": [video_view(v) for v in store.list_videos(bid)],
+        "videos": [video_view(v) for v in vs],
     }
 
 
@@ -533,8 +537,11 @@ def list_batches() -> list[dict]:
     out = []
     for b in store.list_batches():
         vs = store.list_videos(b["id"])
+        sc = pipeline.load_script(b["id"])
+        running = pipeline.is_running(b["id"])
         out.append({
             **{k: b[k] for k in ("id", "name", "status", "message", "created_at")},
+            "progress": pipeline.compute_batch_progress(b, vs, running=running, has_script=bool(sc.get("sentences"))),
             "video_count": len(vs),
             "done_count": sum(v["status"] == "done" for v in vs),
             "size": store.dir_size(store.batch_dir(b["id"])),

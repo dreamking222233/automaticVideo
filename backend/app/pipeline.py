@@ -236,6 +236,7 @@ def _decide(
 ) -> None:
     d = store.video_dir(v)
     if (d / "decision.json").exists() and not force:
+        store.update_video(v["id"], stage="等待算刀")
         return
     store.update_video(v["id"], stage="AI 判断剪辑点")
     decisions, _usage = decide_mod.decide(load_units(v), sentences, sentence_notes=sentence_notes)
@@ -243,6 +244,8 @@ def _decide(
         d / "decision.json",
         {"decisions": decisions, "keep_pauses": [], "keep_head": False, "keep_tail": False},
     )
+    # 每条并发 AI 决策完成时立即更新阶段，实时推进总进度百分比
+    store.update_video(v["id"], stage="等待算刀")
 
 
 def plan_video(
@@ -380,6 +383,10 @@ def _run_batch(bid: str, force: bool) -> None:
         if not videos:
             raise PipelineError("这个批次里还没有视频")
         store.update_batch(bid, status="running", message="准备视频、语音转文字")
+        if force:
+            # 强制重判时将视频状态归位到准备中，确保总剪辑进度从头平滑递增
+            for v in videos:
+                store.update_video(v["id"], status="working", stage="准备处理", progress=0, message="")
         previews: list[Future] = []
         has_ref = load_reference_meta(bid) is not None
         ref_future: Future | None = io_pool.submit(_prepare_reference, bid) if has_ref else None
@@ -485,6 +492,55 @@ def start_batch(bid: str, force: bool = False) -> None:
 
 def is_running(bid: str) -> bool:
     return bid in _running
+
+
+def compute_batch_progress(batch: dict, videos: list[dict], *, running: bool, has_script: bool) -> int:
+    """按五阶段加权估算整批总剪辑进度（0~100 整数），用于前端实时百分比展示。"""
+    if not videos:
+        return 0
+    if not running and batch.get("status") == "done":
+        return 100
+
+    total = 0.0
+    for v in videos:
+        status = v.get("status", "")
+        stage = v.get("stage", "")
+        if status == "error":
+            total += 1.0
+            continue
+        if status == "done" and (not running or stage == "完成"):
+            total += 1.0
+            continue
+        if stage == "完成":
+            total += 1.0
+        elif stage == "同步云端成片":
+            total += 0.97
+        elif stage == "导出成片":
+            vp = max(0.0, min(1.0, float(v.get("progress") or 0.0)))
+            total += 0.70 + 0.26 * vp
+        elif stage == "排队导出":
+            total += 0.70
+        elif stage == "等待算刀":
+            total += 0.65
+        elif stage == "AI 判断剪辑点":
+            total += 0.36
+        elif stage == "等待整批分析":
+            total += 0.30 if has_script else 0.22
+        elif stage == "语音转文字":
+            total += 0.15
+        elif stage == "提取音频":
+            total += 0.10
+        elif stage == "读取视频":
+            total += 0.06
+        elif stage == "拉取云端原片":
+            total += 0.04
+        elif stage == "准备处理":
+            total += 0.02
+
+    pct = int(round((total / len(videos)) * 100))
+    if running:
+        return max(1, min(99, pct))
+    return max(0, min(100, pct))
 
 
 def can_edit_video(v: dict) -> tuple[bool, str]:

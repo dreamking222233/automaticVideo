@@ -16,7 +16,16 @@ const snap = ref<Snapshot | null>(null)
 const overview = ref<Overview | null>(null)
 const scriptDraft = ref('')
 const scriptDirty = ref(false)
-const uploads = ref<{ uid: string; name: string; size: number; progress: number; error: string }[]>([])
+interface UploadItem {
+  uid: string
+  name: string
+  size: number
+  progress: number
+  error: string
+  file: File
+}
+
+const uploads = ref<UploadItem[]>([])
 const refUpload = ref<{ name: string; size: number; progress: number; error: string } | null>(null)
 const showRefMedia = ref(false)
 const uploadStartAt = ref(0)
@@ -36,6 +45,7 @@ let syncing = false
 let wasRunning = false
 
 const busy = computed(() => !!snap.value?.running)
+const overallPct = computed(() => snap.value?.progress ?? 0)
 const uploading = computed(() => uploads.value.some((u) => u.progress < 1 && !u.error))
 const uploadStats = computed(() => {
   const active = uploads.value.filter((u) => !u.error)
@@ -241,7 +251,7 @@ function apply(s: Snapshot) {
   snap.value = s
   const doneCount = s.videos.filter((v) => v.status === 'done').length
   if (s.running) {
-    document.title = `处理中 (${doneCount}/${s.videos.length}) · ${s.batch.name}`
+    document.title = `剪辑中 ${s.progress ?? 0}% (${doneCount}/${s.videos.length}) · ${s.batch.name}`
   } else if (s.batch.status === 'done') {
     document.title = `已完成 · ${s.batch.name}`
   } else {
@@ -367,7 +377,7 @@ async function addFiles(files: FileList | File[] | null) {
 
   // 先将本批选择的文件全部加入队列，再同时并行启动（最多 10 文件协同全局分片调度）
   const jobs = list.map((file) => {
-    const row = { uid: `${++uploadUidSeq}-${file.name}`, name: file.name, size: file.size, progress: 0, error: '' }
+    const row: UploadItem = { uid: `${++uploadUidSeq}-${file.name}`, name: file.name, size: file.size, progress: 0, error: '', file }
     uploads.value.push(row)
     return { file, row: uploads.value[uploads.value.length - 1] }
   })
@@ -388,9 +398,31 @@ async function addFiles(files: FileList | File[] | null) {
       }
     }
     await Promise.all(Array.from({ length: Math.min(FILE_CONCURRENCY, jobs.length) }, worker))
-    uploads.value = uploads.value.filter((u) => u.error)
+    uploads.value = uploads.value.filter((u) => u.error || u.progress < 1)
   } finally {
     await releaseWakeLock()
+  }
+}
+
+async function retryUpload(row: UploadItem) {
+  row.error = ''
+  row.progress = 0
+  await acquireWakeLock()
+  try {
+    await uploadVideo(props.id, row.file, (p) => (row.progress = p))
+    row.progress = 1
+    uploads.value = uploads.value.filter((u) => u.error || u.progress < 1)
+  } catch (e) {
+    row.error = (e as Error).message
+  } finally {
+    await releaseWakeLock()
+  }
+}
+
+function onBeforeUnload(ev: BeforeUnloadEvent) {
+  if (uploading.value) {
+    ev.preventDefault()
+    ev.returnValue = ''
   }
 }
 
@@ -463,6 +495,7 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pageshow', onWakeEvent)
   window.addEventListener('online', onWakeEvent)
+  window.addEventListener('beforeunload', onBeforeUnload)
   await run(async () => apply(await api.batch(props.id)))
   connect()
   const pending = consumePendingFiles()
@@ -488,6 +521,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pageshow', onWakeEvent)
   window.removeEventListener('online', onWakeEvent)
+  window.removeEventListener('beforeunload', onBeforeUnload)
   document.title = '智能口播剪辑'
 })
 </script>
@@ -548,10 +582,13 @@ onBeforeUnmount(() => {
       <div class="kpi-row">
         <div class="kpi-cell">
           <div class="kpi-label">批次进度</div>
-          <div class="kpi-num">{{ batchStats.done }} <span class="kpi-denom">/ {{ batchStats.total }} 条</span></div>
+          <div class="kpi-num">
+            <template v-if="busy">{{ overallPct }}% <span class="kpi-denom">({{ batchStats.done }}/{{ batchStats.total }} 条)</span></template>
+            <template v-else>{{ batchStats.done }} <span class="kpi-denom">/ {{ batchStats.total }} 条</span></template>
+          </div>
           <div class="kpi-sub">
             <template v-if="batchStats.total && batchStats.done === batchStats.total">已全部完成分析与导出</template>
-            <template v-else-if="busy">正在协同处理中…</template>
+            <template v-else-if="busy">{{ snap.batch.message || '正在协同处理中…' }}</template>
             <template v-else>等待处理</template>
           </div>
         </div>
@@ -619,13 +656,25 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 云端后台运行提示：手机锁屏或切回微信不中断处理 -->
+      <!-- 实时总剪辑进度条 + 云端后台运行提示（手机锁屏或切回微信不中断处理） -->
       <div v-if="busy && !uploading" class="cloud-run-tip">
-        <i class="cloud-dot" />
-        <span class="cloud-text">
+        <div class="cloud-top">
+          <i class="cloud-dot" />
+          <strong class="cloud-pct">总剪辑进度 {{ overallPct }}%</strong>
+          <span class="cloud-stage">{{ snap.batch.message || '正在协同处理中' }}</span>
+          <span v-if="reconnecting" class="cloud-sync-tag">正在同步最新进度…</span>
+          <span v-else class="cloud-count">已完成 {{ batchStats.done }}/{{ batchStats.total }} 条</span>
+        </div>
+        <NProgress
+          type="line"
+          :percentage="overallPct"
+          :height="6"
+          :show-indicator="false"
+          color="#18181b"
+        />
+        <div class="cloud-text">
           云端正在自动剪辑 · 现在可随时锁屏或切回微信，回到页面会自动同步最新进度（完成后即可存入相册）
-        </span>
-        <span v-if="reconnecting" class="cloud-sync-tag">正在同步最新进度…</span>
+        </div>
       </div>
 
       <!-- 展开区 A：还原后的标准稿 -->
@@ -681,11 +730,14 @@ onBeforeUnmount(() => {
               <span>总进度 {{ uploadStats.pct }}%</span>
             </div>
             <div v-if="uploading && mobileMode" class="wakelock-tip">
-              上传过程中请保持屏幕常亮，不要切换到后台或锁屏
+              上传时建议保持页面在前台；若临时切回微信，已传分片会自动保留，回到页面自动续传
             </div>
             <div v-for="u in uploads" :key="u.uid" class="uploading">
               <span class="up-name">{{ u.name }}</span>
-              <span v-if="u.error" class="err">{{ u.error }}</span>
+              <template v-if="u.error">
+                <span class="err">{{ u.error }}</span>
+                <NButton size="tiny" quaternary @click="retryUpload(u)">重试</NButton>
+              </template>
               <template v-else>
                 <NProgress type="line" :percentage="Math.round(u.progress * 100)" :show-indicator="false" :height="4" style="width: 180px" />
                 <span class="up-pct">{{ Math.round(u.progress * 100) }}%</span>
@@ -1183,14 +1235,33 @@ h1 {
 }
 .cloud-run-tip {
   display: flex;
-  align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
-  padding: 10px 22px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 22px;
   border-top: 1px solid #f0f0f3;
   background: #fafafa;
   font-size: 12px;
   color: #3f3f46;
+}
+.cloud-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cloud-pct {
+  color: #18181b;
+  font-size: 13px;
+  font-weight: 600;
+}
+.cloud-stage {
+  color: #52525b;
+}
+.cloud-count,
+.cloud-sync-tag {
+  margin-left: auto;
+  font-size: 11px;
+  color: #71717a;
 }
 .cloud-dot {
   width: 7px;
@@ -1202,10 +1273,6 @@ h1 {
 }
 .cloud-text {
   line-height: 1.5;
-}
-.cloud-sync-tag {
-  margin-left: auto;
-  font-size: 11px;
   color: #71717a;
 }
 @keyframes cloud-pulse {
