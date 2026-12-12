@@ -14,7 +14,12 @@ import httpx
 from ..errors import ServiceException
 
 MAX_BYTES = 512 * 1024 * 1024
+DEFAULT_REFERER = "https://www.xiaohongshu.com/"
 USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 Version/16.6 Mobile/15E148 Safari/604.1"
+
+
+class PlatformResponseError(ServiceException):
+    """平台响应不可用，允许尝试其他播放源。"""
 
 
 def validate_url(url: str, allowed_hosts: set[str] | None = None) -> str:
@@ -39,8 +44,8 @@ def validate_url(url: str, allowed_hosts: set[str] | None = None) -> str:
 
 
 @contextmanager
-def safe_response(url: str, allowed_hosts: set[str] | None = None):
-    headers = {"User-Agent": USER_AGENT, "Referer": "https://www.xiaohongshu.com/", "Accept-Encoding": "identity"}
+def safe_response(url: str, allowed_hosts: set[str] | None = None, *, referer: str = DEFAULT_REFERER):
+    headers = {"User-Agent": USER_AGENT, "Referer": referer, "Accept-Encoding": "identity"}
     with httpx.Client(timeout=30, trust_env=False, headers=headers) as client:
         current = url
         for _ in range(5):
@@ -53,15 +58,15 @@ def safe_response(url: str, allowed_hosts: set[str] | None = None):
                     current = urljoin(current, location)
                     continue
                 if response.status_code != 200:
-                    raise ServiceException(f"平台请求失败（HTTP {response.status_code}），请检查链接是否公开有效")
+                    raise PlatformResponseError(f"平台请求失败（HTTP {response.status_code}），请检查链接是否公开有效")
                 yield response
                 return
     raise ServiceException("分享链接跳转次数过多")
 
 
-def read_page(url: str, hosts: set[str]) -> str:
+def read_page(url: str, hosts: set[str], *, referer: str = DEFAULT_REFERER) -> str:
     data = bytearray()
-    with safe_response(url, hosts) as response:
+    with safe_response(url, hosts, referer=referer) as response:
         for chunk in response.iter_bytes(64 * 1024):
             data.extend(chunk)
             if len(data) > 5 * 1024 * 1024:
@@ -69,11 +74,11 @@ def read_page(url: str, hosts: set[str]) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def download(url: str, destination: Path, hosts: set[str]) -> None:
+def download(url: str, destination: Path, hosts: set[str], *, referer: str = DEFAULT_REFERER) -> None:
     partial = destination.with_suffix(destination.suffix + ".part")
     started = time.monotonic()
     try:
-        with safe_response(url, hosts) as response, partial.open("wb") as output:
+        with safe_response(url, hosts, referer=referer) as response, partial.open("wb") as output:
             size = 0
             for chunk in response.iter_bytes(1024 * 1024):
                 size += len(chunk)
@@ -85,7 +90,7 @@ def download(url: str, destination: Path, hosts: set[str]) -> None:
                     raise ServiceException("平台下载超时，请稍后重试")
                 output.write(chunk)
         if not size:
-            raise ServiceException("平台返回了空视频")
+            raise PlatformResponseError("平台返回了空视频")
         partial.replace(destination)
     finally:
         partial.unlink(missing_ok=True)

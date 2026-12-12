@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -16,9 +16,95 @@ from PIL import Image
 from app import config, store
 from app.main import app
 from app.tools.errors import ServiceException
-from app.tools.links import redbook
+from app.tools.links import douyin, redbook, url_security
 from app.tools.links.url_security import validate_url
 from app.tools.service import ToolsService, service
+
+
+class DouyinTests(unittest.TestCase):
+    media = 'https://aweme.snssdk.com/aweme/v1/playwm/'
+    cdn = 'https://v5-dy-ov-experiment.zjcdn.com/video'
+
+    def item(self, video_id):
+        return {'aweme_id': video_id, 'video': {'play_addr': {'url_list': ['blob:x', self.media]}}}
+
+    def page(self, items):
+        page = {'itemId': '123', 'videoInfoRes': {'item_list': items}}
+        return '<script>window._ROUTER_DATA = ' + json.dumps({'loaderData': {'video_(id)/page': page}}) + ';</script>'
+
+    def test_target_and_missing_data(self):
+        self.assertEqual(douyin._share_video(self.page([self.item('456')]), ''), ('123', []))
+        self.assertEqual(douyin._share_video(self.page([self.item('123')]), '456'), ('456', []))
+        for html in ['<video src="blob:a">', 'window._ROUTER_DATA={', 'window._ROUTER_DATA=null']:
+            self.assertEqual(douyin._share_video(html, '123'), ('123', []))
+
+    @patch('app.tools.links.url_security.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('8.8.8.8', 443))])
+    def test_share_redirects_and_referer(self, dns):
+        seen = []
+
+        def handle(request):
+            seen.append(request.headers['referer'])
+            if request.url.host == 'v.douyin.com':
+                return httpx.Response(200, text=self.page([self.item('456'), self.item('123')]))
+            if request.url.host == 'aweme.snssdk.com':
+                return httpx.Response(302, headers={'location': self.cdn})
+            return httpx.Response(200, content=b'video')
+
+        client = httpx.Client
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                httpx, 'Client', side_effect=lambda **kw: client(transport=httpx.MockTransport(handle), **kw)):
+            path = Path(tmp) / 'v.mp4'
+            douyin.download_video('https://v.douyin.com/test/', path)
+            self.assertEqual(path.read_bytes(), b'video')
+            self.assertEqual(seen, [douyin.REFERER] * 3)
+            url_security.read_page('https://www.xiaohongshu.com/', redbook.PAGE_HOSTS)
+            self.assertEqual(seen[-1], 'https://www.xiaohongshu.com/')
+            with patch.object(self, 'cdn', 'https://zjcdn.com.example.org/file'):
+                with self.assertRaises(ServiceException):
+                    douyin.download_video('https://v.douyin.com/test/', path)
+            self.assertFalse(path.with_suffix('.mp4.part').exists())
+
+    def test_blob_player_waits_for_matching_detail(self):
+        def log(method, rid, **data):
+            params = {'requestId': rid, **data}
+            return {'message': json.dumps({'message': {'method': 'Network.' + method, 'params': params}})}
+
+        driver = Mock()
+        response = {'status': 200, 'url': 'https://www.douyin.com/aweme/v1/web/aweme/detail/'}
+        driver.get_log.side_effect = [
+            [log('responseReceived', i, response=response) for i in ['a', 'b']],
+            [log('loadingFinished', 'a'), log('loadingFinished', 'b')],
+        ]
+        driver.execute_cdp_cmd.side_effect = [{'body': json.dumps({'aweme_detail': self.item(i)})} for i in ['456', '123']]
+        pending = set()
+        self.assertEqual(douyin._player_urls(driver, '123', pending), [])
+        self.assertEqual(douyin._player_urls(driver, '123', pending), [self.media])
+        driver.execute_script.assert_not_called()
+
+    def test_recoverable_response_and_hard_limit(self):
+        url = 'https://www.douyin.com/video/123'
+        with patch.object(douyin, 'validate_url', side_effect=lambda value, hosts: value), \
+                patch.object(douyin, 'read_page', side_effect=url_security.PlatformResponseError('HTTP 503')), \
+                patch.object(douyin, '_browser_urls', return_value=[self.media, self.cdn]) as browser, \
+                patch.object(douyin, 'download', side_effect=[httpx.ReadTimeout('timeout'), None]) as fetch:
+            douyin.download_video(url, Path('video.mp4'))
+            browser.assert_called_once_with(url, '123')
+            self.assertEqual(fetch.call_count, 2)
+            fetch.reset_mock()
+            fetch.side_effect = ServiceException('空间不足', 507)
+            with self.assertRaisesRegex(ServiceException, '空间不足'):
+                douyin.download_video(url, Path('video.mp4'))
+            fetch.assert_called_once()
+
+    def test_browser_timeout(self):
+        from selenium.common.exceptions import TimeoutException
+        url = 'https://www.douyin.com/video/123'
+        with patch.object(douyin, 'browser_paths', return_value=('chrome', 'driver')), \
+                patch.object(douyin, 'validate_url', return_value=url), patch('selenium.webdriver.Chrome') as chrome, \
+                patch('selenium.webdriver.support.ui.WebDriverWait.until', side_effect=TimeoutException()):
+            with self.assertRaisesRegex(ServiceException, '未能获取抖音视频'):
+                douyin._browser_urls(url, '123')
+            chrome.return_value.quit.assert_called_once()
 
 
 class ToolsTests(unittest.TestCase):
