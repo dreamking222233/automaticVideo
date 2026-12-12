@@ -26,6 +26,9 @@ from . import config, pipeline, store
 from .core import overview as overview_mod
 from .core import reference as ref_mod
 from .providers import cos_store
+from .tools.errors import ServiceException
+from .tools.router import router as tools_router
+from .tools.service import service as tools_service
 
 logger = logging.getLogger("koubo.auth")
 
@@ -53,12 +56,24 @@ def _safe_ensure_cors() -> None:
 async def lifespan(_: FastAPI):
     store.db()
     pipeline.recover()
+    tools_service.start()
     if cos_store.enabled():
         pipeline.io_pool.submit(_safe_ensure_cors)
-    yield
+    try:
+        yield
+    finally:
+        tools_service.stop()
 
 
 app = FastAPI(title="智能口播剪辑", lifespan=lifespan)
+
+
+@app.exception_handler(ServiceException)
+async def service_error(_: Request, exc: ServiceException):
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+
+app.include_router(tools_router)
 
 
 def _session_token() -> str:

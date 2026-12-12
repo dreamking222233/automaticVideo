@@ -23,6 +23,12 @@ _lock = threading.RLock()
 _db: sqlite3.Connection | None = None
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS tool_tasks (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, action TEXT NOT NULL,
+    filename TEXT NOT NULL, source_name TEXT DEFAULT '', link TEXT DEFAULT '',
+    status TEXT NOT NULL, stage TEXT DEFAULT '', message TEXT DEFAULT '',
+    text TEXT DEFAULT '', duration REAL, created_at REAL, updated_at REAL
+);
 CREATE TABLE IF NOT EXISTS batches (
     id TEXT PRIMARY KEY, name TEXT, script_text TEXT DEFAULT '',
     status TEXT DEFAULT 'draft',      -- draft 待开始 | running 处理中 | done 完成 | error 失败 | interrupted 中断

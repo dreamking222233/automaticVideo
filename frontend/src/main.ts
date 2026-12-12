@@ -9,6 +9,7 @@ const router = createRouter({
   history: createWebHashHistory(),
   routes: [
     { path: '/', component: BatchList },
+    { path: '/tools', component: () => import('./pages/Tools.vue') },
     { path: '/batch/:id', component: BatchDetail, props: true },
     { path: '/video/:id', component: VideoReview, props: true },
   ],

@@ -8,6 +8,8 @@ httpx==0.28.1
 python-dotenv==1.2.4
 numpy==2.5.4
 soundfile==0.14.0
+Pillow>=11.3,<13
+selenium>=4.30,<5
 
 # 仅 analysis/ 下的分析、评测脚本需要
 scipy==1.18.1

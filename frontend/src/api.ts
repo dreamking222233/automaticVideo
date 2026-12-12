@@ -148,7 +148,7 @@ export interface Overview {
   pause_after: (number | null)[]
 }
 
-async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
@@ -201,7 +201,7 @@ type CosInitResp =
   | { mode: 'cos_put'; vid: string; key: string; put_url: string }
   | { mode: 'cos_multipart'; vid: string; key: string; upload_id: string; part_size: number; part_urls: string[] }
 
-function uploadLocal<T>(url: string, file: File, onProgress: (p: number) => void): Promise<T> {
+export function uploadLocal<T>(url: string, file: File, onProgress: (p: number) => void, raw = false): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', url)
@@ -220,6 +220,11 @@ function uploadLocal<T>(url: string, file: File, onProgress: (p: number) => void
       reject(new Error(detail))
     }
     xhr.onerror = () => reject(new Error('网络中断，上传失败'))
+    if (raw) {
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+      xhr.send(file)
+      return
+    }
     const form = new FormData()
     form.append('file', file)
     xhr.send(form)

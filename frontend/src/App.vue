@@ -10,10 +10,11 @@ import {
   type GlobalThemeOverrides,
 } from 'naive-ui'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from './api'
 
 const router = useRouter()
+const route = useRoute()
 
 const authReady = ref(false)
 const authEnabled = ref(false)
@@ -142,10 +143,10 @@ const themeOverrides: GlobalThemeOverrides = {
               </div>
 
               <div class="topbar-right">
-                <div class="topbar-meta">
-                  <span class="live-dot" />
-                  <span>豆包语音 2.0 · 火山方舟 · 全班协同剪辑</span>
-                </div>
+                <nav class="workspace-nav" aria-label="工作台导航">
+                  <RouterLink to="/" :class="{ active: route.path !== '/tools' }">口播剪辑</RouterLink>
+                  <RouterLink to="/tools" :class="{ active: route.path === '/tools' }">工具集</RouterLink>
+                </nav>
                 <NButton v-if="authReady && authEnabled && authed" size="tiny" tertiary @click="handleLogout">
                   退出
                 </NButton>
@@ -263,6 +264,23 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 12px;
+}
+.workspace-nav {
+  display: flex;
+  gap: 4px;
+}
+.workspace-nav a {
+  color: #71717a;
+  text-decoration: none;
+  font-size: 13px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.workspace-nav a.active {
+  background: #f0f0f2;
+  color: #18181b;
+  font-weight: 600;
 }
 .live-dot {
   width: 5px;

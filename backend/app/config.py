@@ -19,6 +19,8 @@ ARK_REASONING_EFFORT = os.getenv("ARK_REASONING_EFFORT", "high").strip()
 ARK_FALLBACK_MODEL = os.getenv("ARK_FALLBACK_MODEL", "doubao-seed-2-1-pro-260915").strip()
 ARK_BASE_URL = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
 ACCESS_PASSWORD = os.getenv("ACCESS_PASSWORD", "").strip()
+BAIDU_OCR_API_KEY = os.getenv("BAIDU_OCR_API_KEY", "").strip()
+BAIDU_OCR_SECRET_KEY = os.getenv("BAIDU_OCR_SECRET_KEY", "").strip()
 
 COS_SECRET_ID = os.getenv("COS_SECRET_ID", "").strip()
 COS_SECRET_KEY = os.getenv("COS_SECRET_KEY", "").strip()
