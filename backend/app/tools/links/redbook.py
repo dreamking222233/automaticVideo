@@ -10,7 +10,7 @@ from pathlib import Path
 from ..errors import ServiceException
 from .url_security import download, read_page
 
-PAGE_HOSTS = {"xhslink.com", "xhslink.cn", "xiaohongshu.com"}
+PAGE_HOSTS = {"xhslink.com", "xhslink.cn", "xiaohongshu.com", "rednote.com"}
 MEDIA_HOSTS = {"xhscdn.com", "xiaohongshu.com", "xhslink.com", "xhslink.cn"}
 
 

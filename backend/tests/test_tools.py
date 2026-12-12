@@ -222,6 +222,10 @@ class ToolsTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/tools/links', json={'text': 'http://127.0.0.1/a'}).status_code, 400)
         for url in ['http://127.0.0.1', 'http://169.254.169.254/', 'file:///etc/passwd', 'https://user:pass@example.com/']:
             with self.assertRaises(ServiceException): validate_url(url)
+        with patch('app.tools.links.url_security.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('8.8.8.8', 443))]):
+            self.assertEqual(validate_url('https://www.rednote.com/explore/abc', redbook.PAGE_HOSTS), 'https://www.rednote.com/explore/abc')
+            with self.assertRaises(ServiceException):
+                validate_url('https://rednote.com.example.org/', redbook.PAGE_HOSTS)
         html = '<script>window.__INITIAL_STATE__ = ' + json.dumps({'noteData': {'data': {'noteData': {'video': {'consumer': {'originVideoKey': 'abc.mp4'}}}}}}) + '</script>'
         self.assertEqual(redbook.choose_streams(redbook.parse_video(html)), ['https://sns-video-bd.xhscdn.com/abc.mp4'])
         self.assertEqual(redbook.choose_streams({'media': {'stream': {'h264': [
