@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .. import config, pipeline, store
-from ..providers import volc_asr
+from ..providers import cos_store, volc_asr
 from .errors import ServiceException
 from .links import douyin, redbook
 
@@ -46,6 +46,7 @@ class ToolsService:
         self.downloads: dict[str, int] = {}
         self.lock_file = None
         self.accepting = False
+        self.deleting: set[str] = set()
 
     @property
     def root(self) -> Path:
@@ -65,15 +66,41 @@ class ToolsService:
         result.pop("link", None)
         if not detail:
             result.pop("text", None)
-        # 处理中只暴露已写完的源文件，结果文件在完成后可用。
+        directory = self.directory(task["id"])
         names = {"source": task["source_name"]}
         if task["status"] == "done":
             names.update({"audio": "audio.mp3", "text": "result.txt"})
         result["files"] = {kind: f"/api/tools/tasks/{task['id']}/files/{kind}"
                            for kind, name in names.items()
                            if name and task["status"] in {"done", "error", "interrupted"}
-                           and (self.directory(task["id"]) / name).is_file()}
+                           and self._available(directory, name)}
         return result
+
+    @staticmethod
+    def _available(directory: Path, name: str) -> bool:
+        if cos_store.enabled():
+            return bool(cos_store.has_file(directory, name))
+        return (directory / name).is_file()
+
+    @staticmethod
+    def _save(path: Path) -> None:
+        if not cos_store.enabled():
+            return
+        key = cos_store.version_key(f"tools/{path.parent.name}/{path.name}")
+        try:
+            cos_store.put_file(path, key, meta_dir=path.parent)
+            if cos_store.has_file(path.parent, path.name) != key:
+                raise cos_store.CosError("未写入文件索引")
+        except (OSError, cos_store.CosError) as exc:
+            raise ServiceException("保存至 COS 失败，请稍后重试", 503) from exc
+
+    @staticmethod
+    def _clear_temp(directory: Path) -> None:
+        if not cos_store.enabled() or not directory.exists():
+            return
+        for path in directory.iterdir():
+            if path.name != cos_store.META_FILE and path.is_file():
+                path.unlink(missing_ok=True)
 
     def list(self) -> list[dict]:
         return [self.view(t, False) for t in store._rows(
@@ -169,6 +196,7 @@ class ToolsService:
             raise ServiceException("文件为空")
         source = self.directory(task["id"]) / task["source_name"]
         duration = self.validate_source(source, task["kind"])
+        self._save(source)
         with self.lock:
             self.update(task["id"], status="queued", stage="等待处理", duration=duration)
         return self.view(self.get(task["id"]))
@@ -249,17 +277,39 @@ class ToolsService:
         return "\n".join(row.get("words", "") for row in data.get("words_result", []))
 
     def process(self, task: dict) -> None:
+        try:
+            if self.stopping.is_set():
+                raise ServiceException("服务停止，任务已中断")
+            self.require_capability(task["kind"], task["action"])
+            if store.disk_free() < MIN_FREE:
+                raise ServiceException("服务器可用空间不足，请清理历史文件后重试", 507)
+            self._process(task)
+        finally:
+            self._clear_temp(self.directory(task["id"]))
+
+    def _process(self, task: dict) -> None:
         task_id = task["id"]
         directory = self.directory(task_id)
         source = directory / task["source_name"]
-        if task["link"]:
+        key = cos_store.has_file(directory, source.name)
+        if key and not source.exists():
+            try:
+                cos_store.pull_to_local(key, source)
+            except cos_store.CosError as exc:
+                raise ServiceException("读取 COS 原文件失败，请确认文件尚未过期", 503) from exc
+        elif not key and task["link"]:
             self.update(task_id, stage="正在获取平台视频")
             if task["kind"] == "douyin":
                 douyin.download_video(task["link"], source)
             else:
                 redbook.download_video(task["link"], source, self.ffmpeg)
             duration = self.validate_source(source, task["kind"])
+            self._save(source)
             self.update(task_id, duration=duration)
+        if not source.is_file():
+            raise ServiceException("原文件已清理，请重新上传")
+        if cos_store.enabled() and not key and not task["link"]:
+            self._save(source)
         if task["kind"] == "image":
             self.update(task_id, stage="正在识别图片文字")
             text = self.ocr(source)
@@ -282,6 +332,12 @@ class ToolsService:
             temp = directory / "result.txt.tmp"
             temp.write_text(text, encoding="utf-8")
             temp.replace(directory / "result.txt")
+        if cos_store.enabled():
+            self.update(task_id, stage="正在保存至 COS")
+            for name in ("audio.mp3", "transcript.json", "result.txt"):
+                if (directory / name).is_file():
+                    self._save(directory / name)
+            self._clear_temp(directory)
         with self.lock:
             if self.stopping.is_set():
                 raise ServiceException("服务停止，任务已中断")
@@ -303,11 +359,6 @@ class ToolsService:
                 self.stopping.wait(0.75)
                 continue
             try:
-                if self.stopping.is_set():
-                    raise ServiceException("服务停止，任务已中断")
-                self.require_capability(task["kind"], task["action"])
-                if store.disk_free() < MIN_FREE:
-                    raise ServiceException("服务器可用空间不足，请清理历史文件后重试", 507)
                 self.process(task)
             except Exception as exc:
                 if isinstance(exc, (ServiceException, volc_asr.AsrError)):
@@ -331,6 +382,8 @@ class ToolsService:
             self.stopping.clear()
             for task in store._rows("SELECT * FROM tool_tasks WHERE status IN ('running','uploading','deleting')"):
                 if task["status"] == "deleting":
+                    if cos_store.enabled():
+                        continue
                     try:
                         self._clean_deleted(task["id"])
                     except ServiceException:
@@ -340,10 +393,39 @@ class ToolsService:
                     store._exec("DELETE FROM tool_tasks WHERE id=?", (task["id"],))
                 else:
                     self.update(task["id"], status="interrupted", stage="服务重启", message="服务重启导致中断，可点击重试")
+            if cos_store.enabled():
+                for row in store._rows("SELECT id FROM tool_tasks WHERE status IN ('done','error','interrupted')"):
+                    directory = self.directory(row["id"])
+                    if (directory / cos_store.META_FILE).is_file() or self.get(row["id"])["link"]:
+                        self._clear_temp(directory)
             self.accepting = True
         self.workers = [threading.Thread(target=self._worker, name=f"tools-{i}", daemon=True) for i in range(2)]
+        if cos_store.enabled():
+            self.workers.append(threading.Thread(target=self._maintenance, name="tools-cleanup", daemon=True))
         for worker in self.workers:
             worker.start()
+
+    def _maintenance(self) -> None:
+        configured = False
+        while not self.stopping.is_set():
+            if not configured:
+                try:
+                    cos_store.ensure_lifecycle()
+                    configured = True
+                except Exception as exc:
+                    logger.warning("COS 生命周期配置失败，将重试 type=%s", type(exc).__name__)
+            try:
+                cos_store.sweep_expired()
+                for row in store._rows("SELECT id FROM tool_tasks WHERE status='deleting'"):
+                    if self.stopping.is_set():
+                        return
+                    try:
+                        self._clean_deleted(row["id"])
+                    except ServiceException:
+                        logger.warning("工具文件删除待重试 id=%s", row["id"])
+            except Exception as exc:
+                logger.warning("定期清理失败 type=%s", type(exc).__name__)
+            self.stopping.wait(300)
 
     def stop(self) -> None:
         with self.lock:
@@ -368,20 +450,29 @@ class ToolsService:
                 raise ServiceException("文件正在下载，请下载完成后重试", 409)
             self._capacity()
             self.require_capability(task["kind"], task["action"])
-            if not task["link"] and not (self.directory(task_id) / task["source_name"]).is_file():
+            if not task["link"] and not self._available(self.directory(task_id), task["source_name"]):
                 raise ServiceException("原文件已丢失，请重新上传")
             self.update(task_id, status="queued", stage="等待重试", message="", text="")
             return self.view(self.get(task_id))
 
     def _clean_deleted(self, task_id: str) -> None:
+        with self.lock:
+            if task_id in self.deleting:
+                raise ServiceException("任务正在删除", 409)
+            self.deleting.add(task_id)
         directory = self.directory(task_id)
         try:
+            if cos_store.enabled():
+                cos_store.delete_task(task_id)
             if directory.exists():
                 shutil.rmtree(directory)
-        except OSError as exc:
-            logger.error("工具目录清理失败 id=%s", task_id)
-            raise ServiceException("目录清理失败，请稍后再次删除", 503) from exc
-        store._exec("DELETE FROM tool_tasks WHERE id=? AND status='deleting'", (task_id,))
+            store._exec("DELETE FROM tool_tasks WHERE id=? AND status='deleting'", (task_id,))
+        except (OSError, ValueError, cos_store.CosError) as exc:
+            logger.error("工具文件清理失败 id=%s", task_id)
+            raise ServiceException("文件清理失败，后台将重试", 503) from exc
+        finally:
+            with self.lock:
+                self.deleting.discard(task_id)
 
     def delete(self, task_id: str) -> None:
         with self.lock:
@@ -391,7 +482,7 @@ class ToolsService:
             if rows[0]["status"] in {"running", "uploading"} or self.downloads.get(task_id, 0):
                 raise ServiceException("任务正在处理、上传或下载，请稍后删除", 409)
             self.update(task_id, status="deleting")
-            self._clean_deleted(task_id)
+        self._clean_deleted(task_id)
 
     def acquire_file(self, task_id: str, kind: str) -> tuple[Path, str]:
         with self.lock:

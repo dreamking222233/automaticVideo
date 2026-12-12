@@ -47,9 +47,8 @@ def _safe_ensure_cors() -> None:
     try:
         cos_store.ensure_cors()
         cos_store.ensure_accelerate()
-        cos_store.ensure_lifecycle()
     except Exception:
-        logger.exception("启动时初始化 COS CORS/全球加速/生命周期失败")
+        logger.exception("启动时初始化 COS CORS/全球加速失败")
 
 
 @asynccontextmanager
@@ -473,7 +472,7 @@ def _reference_view(bid: str) -> dict | None:
     prof = pipeline.load_reference_profile(bid) or {}
     ext = meta.get("ext", "")
     src_name = f"source{ext}"
-    has_media = (rdir / src_name).exists() or bool(cos_store.has_file(rdir, src_name))
+    has_media = cos_store.available(rdir, src_name)
     anchors = prof.get("sound_anchors") or []
     return {
         "filename": meta.get("filename", ""),
@@ -500,9 +499,9 @@ def video_view(v: dict) -> dict:
     return {
         **{k: v[k] for k in ("id", "batch_id", "filename", "idx", "status", "stage", "progress", "message",
                              "raw_duration", "out_duration", "cuts", "stale")},
-        "has_source": store.source_path(v).exists() or bool(cos_store.has_file(d, src_name)),
-        "has_preview": (d / "preview.mp4").exists() or bool(cos_store.has_file(d, "preview.mp4")),
-        "has_output": (d / "output.mp4").exists() or bool(cos_store.has_file(d, "output.mp4")),
+        "has_source": cos_store.available(d, src_name),
+        "has_preview": cos_store.available(d, "preview.mp4"),
+        "has_output": cos_store.available(d, "output.mp4"),
         "has_cutlist": (d / "cutlist.json").exists(),
         "has_asr": (d / "asr.json").exists(),
         "has_decision": (d / "decision.json").exists(),
@@ -683,6 +682,8 @@ def download_batch(bid: str):
     for v in store.list_videos(bid):
         vdir = store.video_dir(v)
         p = vdir / "output.mp4"
+        if not cos_store.remaining(vdir, "output.mp4"):
+            continue
         if not p.exists():
             cos_key = cos_store.has_file(vdir, "output.mp4")
             if cos_key:
@@ -697,6 +698,8 @@ def download_batch(bid: str):
     digest = hashlib.sha1(json.dumps(sig).encode("utf-8")).hexdigest()[:8]
     zname = f"outputs_{digest}.zip"
     zpath = bdir / zname
+    if not cos_store.remaining(bdir, zname):
+        raise HTTPException(410, "打包文件已过期")
     if not zpath.exists():
         for old_zip in bdir.glob("outputs_*.zip"):
             old_zip.unlink(missing_ok=True)
@@ -716,7 +719,7 @@ def download_batch(bid: str):
         cos_key = cos_store.has_file(bdir, zname)
         if not cos_key:
             try:
-                cos_key = f"batches/{bid}/{zname}"
+                cos_key = cos_store.version_key(f"batches/{bid}/{zname}")
                 cos_store.put_file(zpath, cos_key, meta_dir=bdir, meta_name=zname)
             except Exception:
                 logger.exception("同步打包 zip 至 COS 失败，回退 Nginx/本地发送")
@@ -726,7 +729,7 @@ def download_batch(bid: str):
                 "GET",
                 cos_key,
                 {"response-content-type": "application/zip", "response-content-disposition": _content_disposition(dl_name)},
-                expires=7200,
+                expires=cos_store.remaining(bdir, zname),
                 custom_host=cos_store.browser_download_host(),
             )
             return RedirectResponse(url, status_code=302)
@@ -763,11 +766,13 @@ def batch_export_urls(bid: str, vid: str = "") -> dict:
 
         vdir = store.video_dir(v)
         p = vdir / "output.mp4"
+        if not cos_store.remaining(vdir, "output.mp4"):
+            continue
         cos_key = cos_store.has_file(vdir, "output.mp4")
 
         if cos_store.enabled() and not cos_key and p.exists():
             try:
-                cos_key = f"batches/{bid}/{v['id']}/output.mp4"
+                cos_key = cos_store.version_key(f"batches/{bid}/{v['id']}/output.mp4")
                 cos_store.put_file(p, cos_key, meta_dir=vdir, meta_name="output.mp4")
             except Exception:
                 logger.exception("生成存相册链接时同步 COS 失败 vid=%s", v["id"])
@@ -783,7 +788,7 @@ def batch_export_urls(bid: str, vid: str = "") -> dict:
                 "GET",
                 cos_key,
                 {"response-content-type": "video/mp4"},
-                expires=7200,
+                expires=cos_store.remaining(vdir, "output.mp4"),
                 custom_host=dl_host,
             )
         else:
@@ -1012,7 +1017,7 @@ def ref_cos_init(bid: str, body: CosInitIn) -> dict:
     if not cos_store.enabled():
         return {"mode": "local"}
 
-    key = f"batches/{bid}/ref/source{ext}"
+    key = cos_store.version_key(f"batches/{bid}/ref/source{ext}")
     size = max(0, int(body.size))
     hosts = cos_store.browser_upload_hosts()
     offset = int(uuid.uuid4().hex[:4], 16)
@@ -1057,8 +1062,7 @@ def ref_cos_complete(bid: str, body: RefCosCompleteIn) -> dict:
     ext = Path(filename).suffix.lower()
     if ext not in ref_mod.REF_EXTS:
         raise HTTPException(400, f"不支持的示范文件格式：{filename}")
-    expected_key = f"batches/{bid}/ref/source{ext}"
-    if body.key != expected_key:
+    if not re.fullmatch(rf"batches/{re.escape(bid)}/ref/[0-9a-f]{{32}}/source{re.escape(ext)}", body.key):
         raise HTTPException(400, "非法的示范对象路径")
 
     if body.upload_id:
@@ -1086,7 +1090,7 @@ def ref_cos_complete(bid: str, body: RefCosCompleteIn) -> dict:
 @app.post("/api/batches/{bid}/reference/cos-abort")
 def ref_cos_abort(bid: str, body: RefCosAbortIn) -> dict:
     need_batch(bid)
-    if not body.key.startswith(f"batches/{bid}/ref/"):
+    if not re.fullmatch(rf"batches/{re.escape(bid)}/ref/[0-9a-f]{{32}}/source\.[a-z0-9]+", body.key):
         raise HTTPException(400, "非法的示范对象路径")
     cos_store.abort_multipart(body.key, body.upload_id)
     return {"ok": True}
@@ -1158,6 +1162,8 @@ def get_reference_media(bid: str):
     rdir = store.ref_dir(bid)
     src_name = f"source{meta['ext']}"
     mime = mimetypes.guess_type(meta.get("filename") or src_name)[0] or "application/octet-stream"
+    if not cos_store.remaining(rdir, src_name):
+        raise HTTPException(410, "示范文件已过期")
     cos_key = cos_store.has_file(rdir, src_name)
     if cos_key:
         return RedirectResponse(
@@ -1165,7 +1171,7 @@ def get_reference_media(bid: str):
                 "GET",
                 cos_key,
                 {"response-content-type": mime},
-                expires=7200,
+                expires=cos_store.remaining(rdir, src_name),
                 custom_host=cos_store.browser_download_host(),
             ),
             status_code=302,
@@ -1270,7 +1276,7 @@ def edit_decisions(vid: str, body: EditIn) -> dict:
 @app.post("/api/videos/{vid}/render")
 def rerender(vid: str) -> dict:
     v = need_video(vid)
-    if not store.source_path(v).exists() and not cos_store.has_file(store.video_dir(v), store.source_path(v).name):
+    if not cos_store.available(store.video_dir(v), store.source_path(v).name):
         raise HTTPException(409, "原片已被清理，无法重新导出")
     try:
         pipeline.start_render(vid)
@@ -1282,13 +1288,15 @@ def rerender(vid: str) -> dict:
 def _file(v: dict, name: str, download_name: str | None = None):
     d = store.video_dir(v)
     p = d / name
+    if not cos_store.remaining(d, name):
+        raise HTTPException(410, "文件已过期")
     cos_key = cos_store.has_file(d, name)
     if cos_key:
         params = {"response-content-type": "video/mp4"}
         if download_name:
             params["response-content-disposition"] = _content_disposition(download_name)
         return RedirectResponse(
-            cos_store.presign_url("GET", cos_key, params, expires=7200, custom_host=cos_store.browser_download_host()),
+            cos_store.presign_url("GET", cos_key, params, expires=cos_store.remaining(d, name), custom_host=cos_store.browser_download_host()),
             status_code=302,
         )
     if not p.exists():

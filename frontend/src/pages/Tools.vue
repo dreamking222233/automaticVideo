@@ -88,7 +88,8 @@ async function refresh() {
     if (selected.value) {
       const current = rows.find(t => t.id === selected.value?.id)
       if (!current) selected.value = null
-      else if (active(selected.value) || current.status !== selected.value.status) await selectTask(current)
+      else if (active(selected.value) || current.status !== selected.value.status ||
+               JSON.stringify(current.files) !== JSON.stringify(selected.value.files)) await selectTask(current)
     }
   } catch (e) {
     if (!disposed) refreshError.value = (e as Error).message
@@ -204,6 +205,7 @@ onBeforeUnmount(() => { disposed = true; selectionVersion++; clearTimeout(timer)
       <div class="submit-row"><span class="muted">任务在后台处理，可稍后回来查看。</span><NButton type="primary" attr-type="submit" :loading="submitting" :disabled="!canSubmit">{{ submitting ? '正在提交' : '开始处理' }}</NButton></div>
     </form>
 
+    <p class="muted">文件保留 7 天，过期后仍可查看和复制识别文字。</p>
     <div class="history-heading"><h2>最近任务</h2><NButton size="small" quaternary @click="refresh">刷新</NButton></div>
     <NAlert v-if="refreshError" type="error" class="refresh-error">{{ refreshError }}</NAlert>
     <NSpin :show="loading">

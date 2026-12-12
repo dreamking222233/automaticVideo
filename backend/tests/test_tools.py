@@ -15,6 +15,7 @@ from PIL import Image
 
 from app import config, store
 from app.main import app
+from app.providers import cos_store
 from app.tools.errors import ServiceException
 from app.tools.links import douyin, redbook, url_security
 from app.tools.links.url_security import validate_url
@@ -155,6 +156,67 @@ class ToolsTests(unittest.TestCase):
         service.update(task['id'], status='running')
         service.process(service.get(task['id']))
         return service.get(task['id'])
+
+    def test_cos_files_and_retry(self):
+        def put(path, key, meta_dir):
+            cos_store.record_meta(meta_dir, path.name, key, path.stat().st_size)
+
+        with patch.object(cos_store, 'enabled', return_value=True), patch.object(cos_store, 'put_file', side_effect=put), \
+                patch.object(cos_store, 'browser_download_host', return_value='cdn.test'), \
+                patch.object(cos_store, 'presign_url', return_value='https://cdn.test/file') as sign:
+            task = self.upload(action='extract').json()
+            folder = service.directory(task['id'])
+            source = folder / 'source.mp4'
+            source.unlink()
+            service.update(task['id'], status='error')
+            service.retry(task['id'])
+            with patch.object(cos_store, 'pull_to_local', side_effect=lambda k, p: p.write_bytes(self.video.read_bytes())):
+                done = self.process(task)
+            self.assertEqual([p.name for p in folder.iterdir()], [cos_store.META_FILE])
+            files = service.view(done)['files']
+            self.assertEqual(set(files), {'source', 'audio'})
+            r = self.client.get(files['audio'] + '?download=true', follow_redirects=False)
+            self.assertEqual((r.status_code, r.headers['location']), (302, 'https://cdn.test/file'))
+            self.assertIn('attachment', sign.call_args.args[2]['response-content-disposition'])
+            self.assertFalse(service.downloads)
+            with patch('time.time', return_value=time.time() + 7 * 86400 + 5):
+                self.assertFalse(service.view(done)['files'])
+                self.assertEqual(self.client.get(files['audio']).status_code, 404)
+            with patch.object(cos_store, 'delete_task', side_effect=cos_store.CosError('failed')):
+                self.assertEqual(self.client.delete('/api/tools/tasks/' + task['id']).status_code, 503)
+            with patch.object(cos_store, 'delete_task') as delete:
+                service.delete(task['id'])
+                delete.assert_called_once_with(task['id'])
+
+    def test_cos_early_failure_cleanup_and_lifecycle_retry(self):
+        task = self.upload().json()
+        folder = service.directory(task['id'])
+        cos_store.record_meta(folder, 'source.mp4', 'tools/fixture', 1)
+        with patch.object(cos_store, 'enabled', return_value=True), patch.object(store, 'disk_free', return_value=0):
+            with self.assertRaisesRegex(ServiceException, '空间不足'):
+                self.process(task)
+            self.assertFalse((folder / 'source.mp4').exists())
+        with patch.object(service, 'stopping') as stop, patch.object(cos_store, 'sweep_expired') as sweep, \
+                patch.object(cos_store, 'ensure_lifecycle', side_effect=[cos_store.CosError('busy'), None]) as setup:
+            stop.is_set.side_effect = [False, False, True]
+            service._maintenance()
+            self.assertEqual(setup.call_count, 2)
+            self.assertEqual(sweep.call_count, 2)
+
+    def test_cos_failure_and_restart(self):
+        with patch.object(cos_store, 'enabled', return_value=True), \
+                patch.object(cos_store, 'put_file', side_effect=cos_store.CosError('fail')):
+            self.assertEqual(self.upload().status_code, 503)
+            self.assertFalse(store._rows('SELECT * FROM tool_tasks'))
+        task = self.upload().json()
+        folder = service.directory(task['id'])
+        cos_store.record_meta(folder, 'source.mp4', 'tools/example', 123)
+        service.update(task['id'], status='running')
+        service.stop()
+        with patch.object(cos_store, 'enabled', return_value=True), patch.object(service, '_maintenance'):
+            service.start()
+            self.assertFalse((folder / 'source.mp4').exists())
+            self.assertEqual(service.retry(task['id'])['status'], 'queued')
 
     def test_auth_and_existing_entry(self):
         self.client.post('/api/auth/logout')

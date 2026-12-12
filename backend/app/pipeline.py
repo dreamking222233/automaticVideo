@@ -151,7 +151,7 @@ def _preview(v: dict) -> None:
             try:
                 cos_store.put_file(
                     d / "preview.mp4",
-                    f"batches/{v['batch_id']}/{v['id']}/preview.mp4",
+                    cos_store.version_key(f"batches/{v['batch_id']}/{v['id']}/preview.mp4"),
                     meta_dir=d,
                     meta_name="preview.mp4",
                 )
@@ -314,10 +314,28 @@ def plan_video(
     )
 
 
+def _sync_output(v: dict, d: Path) -> None:
+    if not cos_store.enabled():
+        return
+    store.update_video(v["id"], stage="同步云端成片")
+    key = cos_store.version_key(f"batches/{v['batch_id']}/{v['id']}/output.mp4")
+    try:
+        cos_store.put_file(d / "output.mp4", key, meta_dir=d)
+        if cos_store.has_file(d, "output.mp4") != key:
+            raise cos_store.CosError("未写入成片索引")
+    except Exception as exc:
+        cos_store.remove_meta(d, ["output.mp4"])
+        raise PipelineError("成片同步至 COS 失败，请重试导出") from exc
+
+
 def render_video(v: dict, force: bool = False) -> None:
     d = store.video_dir(v)
     v = store.get_video(v["id"])
     if (d / "output.mp4").exists() and not v["stale"] and not force:
+        if not cos_store.remaining(d, "output.mp4"):
+            raise PipelineError("成片已过期，请重新导出")
+        if not cos_store.has_file(d, "output.mp4"):
+            _sync_output(v, d)
         store.update_video(v["id"], status="done", stage="完成", progress=1)
         return
     cut = store.read_json(d / "cutlist.json")
@@ -346,17 +364,7 @@ def render_video(v: dict, force: bool = False) -> None:
         # 清理旧的批次打包缓存，确保重新导出后下载到最新成片合集
         for old_zip in store.batch_dir(v["batch_id"]).glob("outputs_*.zip"):
             old_zip.unlink(missing_ok=True)
-        if cos_store.enabled():
-            store.update_video(v["id"], stage="同步云端成片")
-            try:
-                cos_store.put_file(
-                    d / "output.mp4",
-                    f"batches/{v['batch_id']}/{v['id']}/output.mp4",
-                    meta_dir=d,
-                    meta_name="output.mp4",
-                )
-            except Exception:
-                traceback.print_exc()
+        _sync_output(v, d)
     store.update_video(v["id"], status="done", stage="完成", progress=1, stale=0, out_duration=round(res["duration"], 2))
 
 

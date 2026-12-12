@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import mimetypes
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .. import store
+from ..providers import cos_store
 from .errors import ServiceException
 from .service import IMAGE_LIMIT, MEDIA_LIMIT, MIN_FREE, service
 
@@ -89,5 +91,19 @@ class LeasedFileResponse(FileResponse):
 @router.get("/tasks/{task_id}/files/{kind}")
 def file(task_id: str, kind: str, download: bool = False):
     path, name = service.acquire_file(task_id, kind)
-    return LeasedFileResponse(task_id, path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    if cos_store.enabled():
+        try:
+            key = cos_store.has_file(path.parent, path.name)
+            ttl = cos_store.remaining(path.parent, path.name, 3600)
+            if not key or not ttl:
+                raise ServiceException("文件已过期", 410)
+            disposition = "attachment" if download else "inline"
+            params = {"response-content-type": media_type,
+                      "response-content-disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}"}
+            url = cos_store.presign_url("GET", key, params, expires=ttl, custom_host=cos_store.browser_download_host())
+            return RedirectResponse(url, status_code=302, headers={"Cache-Control": "private, no-store"})
+        finally:
+            service.release_file(task_id)
+    return LeasedFileResponse(task_id, path, media_type=media_type,
                               filename=name, content_disposition_type="attachment" if download else "inline")

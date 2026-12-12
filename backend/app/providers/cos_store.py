@@ -12,6 +12,9 @@ import logging
 import threading
 import time
 import urllib.parse
+import uuid
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -21,6 +24,8 @@ from .. import config
 
 logger = logging.getLogger("koubo.cos")
 
+RETENTION = 7 * 86400
+PREFIXES = ("tools/", "batches/")
 META_FILE = "cos_meta.json"
 _meta_lock = threading.RLock()
 _pull_locks_guard = threading.Lock()
@@ -382,12 +387,30 @@ def remove_meta(dir_path: Path, names: list[str]) -> list[tuple[str, int]]:
     return removed
 
 
+def version_key(key: str) -> str:
+    parent, name = key.rsplit("/", 1)
+    return f"{parent}/{uuid.uuid4().hex}/{name}"
+
+
+def remaining(directory: Path, name: str, limit: int = 7200) -> int:
+    if not enabled():
+        return limit
+    item = read_meta(directory).get(name)
+    if not item:
+        return limit
+    return max(0, min(limit, int(float(item.get("ts") or 0) + RETENTION - time.time())))
+
+
+def available(directory: Path, name: str) -> bool:
+    return bool(remaining(directory, name) and ((directory / name).is_file() or has_file(directory, name)))
+
+
 def has_file(dir_path: Path, name: str) -> str | None:
     """若已开启 COS 且本地索引记录了该文件，返回 COS 对象 Key。"""
     if not enabled():
         return None
     item = read_meta(dir_path).get(name)
-    if isinstance(item, dict) and item.get("key"):
+    if isinstance(item, dict) and item.get("key") and remaining(dir_path, name):
         return str(item["key"])
     return None
 
@@ -605,35 +628,95 @@ def delete_prefix(prefix: str) -> None:
 
 
 def ensure_lifecycle() -> None:
-    """设置存储桶生命周期规则：自动清理超过 1 天未合并的孤儿分片碎片（不影响任何正常文件）。"""
+    """合并项目规则，读取失败时保留桶的原配置。"""
     if not enabled():
         return
-    xml_body = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<LifecycleConfiguration>"
-        "<Rule>"
-        "<ID>koubo-abort-incomplete-parts</ID>"
-        "<Filter><Prefix></Prefix></Filter>"
-        "<Status>Enabled</Status>"
-        "<AbortIncompleteMultipartUpload>"
-        "<DaysAfterInitiation>1</DaysAfterInitiation>"
-        "</AbortIncompleteMultipartUpload>"
-        "</Rule>"
-        "</LifecycleConfiguration>"
-    ).encode("utf-8")
-    md5_b64 = base64.b64encode(hashlib.md5(xml_body).digest()).decode("ascii")
-    try:
-        r = _retry_request(
-            "PUT",
-            "/",
-            params={"lifecycle": ""},
-            headers={"Content-Type": "application/xml", "Content-MD5": md5_b64},
-            content=xml_body,
-            timeout=20.0,
-        )
-        if r.status_code not in (200, 204):
-            logger.warning("设置 COS 生命周期规则未生效 status=%s body=%s", r.status_code, r.text[:200])
+    params = {"lifecycle": ""}
+    response = _retry_request("GET", "/", params=params)
+    root = ET.fromstring(response.content)
+    if response.status_code == 404 and root.findtext("{*}Code") == "NoSuchLifecycleConfiguration":
+        root = ET.Element("LifecycleConfiguration")
+    elif response.status_code != 200 or root.tag.split("}")[-1] != "LifecycleConfiguration":
+        raise CosError("读取 COS 生命周期失败")
+    for node in root.iter():
+        node.tag = node.tag.split("}")[-1]
+    before = ET.tostring(root)
+    for rule in root.findall("Rule"):
+        if rule.findtext("ID") in {"koubo-tools-7d", "koubo-batches-7d", "koubo-abort-incomplete-parts"}:
+            root.remove(rule)
+    for prefix in ("", *PREFIXES):
+        rule = ET.SubElement(root, "Rule")
+        identifier = f"koubo-{prefix[:-1]}-7d" if prefix else "koubo-abort-incomplete-parts"
+        ET.SubElement(rule, "ID").text = identifier
+        ET.SubElement(ET.SubElement(rule, "Filter"), "Prefix").text = prefix
+        ET.SubElement(rule, "Status").text = "Enabled"
+        if prefix:
+            ET.SubElement(ET.SubElement(rule, "Expiration"), "Days").text = str(RETENTION // 86400)
         else:
-            logger.info("COS 孤儿分片清理生命周期规则已就绪 bucket=%s", config.COS_BUCKET)
-    except Exception as e:
-        logger.warning("设置 COS 生命周期规则失败 bucket=%s err=%s", config.COS_BUCKET, e)
+            ET.SubElement(ET.SubElement(rule, "AbortIncompleteMultipartUpload"), "DaysAfterInitiation").text = "1"
+    if before == ET.tostring(root):
+        return
+    body = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+    result = _retry_request("PUT", "/", params=params, content=body,
+                            headers={"Content-Type": "application/xml", "Content-MD5": md5})
+    if result.status_code not in (200, 204):
+        raise CosError(f"保存 COS 生命周期失败 HTTP {result.status_code}")
+
+
+def _objects(prefix: str):
+    params = {"prefix": prefix, "max-keys": "1000"}
+    while True:
+        r = _retry_request("GET", "/", params=params)
+        if r.status_code != 200:
+            raise CosError(f"列举 COS 文件失败 HTTP {r.status_code}")
+        root = ET.fromstring(r.content)
+        for obj in root.findall("{*}Contents"):
+            key = obj.findtext("{*}Key") or ""
+            if not key.startswith(prefix) or any(part in (".", "..") for part in key.split("/")):
+                raise CosError("COS 对象路径与清理范围不符")
+            modified = datetime.fromisoformat(obj.findtext("{*}LastModified").replace("Z", "+00:00"))
+            yield key, modified.timestamp(), obj.findtext("{*}ETag")
+        if root.findtext("{*}IsTruncated") != "true":
+            return
+        marker = root.findtext("{*}NextMarker")
+        if not marker or marker == params.get("marker"):
+            raise CosError("COS 分页标识缺失")
+        params["marker"] = marker
+
+
+def _delete_object(key: str, etag: str, *, expired=False) -> None:
+    if not etag:
+        raise CosError("COS 缺少文件标识")
+    r = _retry_request("DELETE", _norm_path(key), headers={"If-Match": etag})
+    if r.status_code not in (200, 204, 404) and not (expired and r.status_code == 412):
+        raise CosError(f"COS 删除失败 HTTP {r.status_code}")
+
+
+def delete_task(task_id: str) -> None:
+    if uuid.UUID(hex=task_id).hex != task_id:
+        raise CosError("工具任务编号无效")
+    for key, _, etag in list(_objects(f"tools/{task_id}/")):
+        _delete_object(key, etag)
+
+
+def sweep_expired() -> None:
+    cutoff = time.time() - RETENTION
+    for prefix in PREFIXES:
+        try:
+            for key, modified, etag in _objects(prefix):
+                if modified > cutoff:
+                    continue
+                try:
+                    head = _retry_request("HEAD", _norm_path(key))
+                    if head.status_code == 404:
+                        continue
+                    if head.status_code != 200:
+                        raise CosError("无法确认对象时间")
+                    stamp = parsedate_to_datetime(head.headers["last-modified"]).timestamp()
+                    if stamp <= cutoff and head.headers["etag"] == etag:
+                        _delete_object(key, etag, expired=True)
+                except Exception as exc:
+                    logger.warning("过期对象清理失败，将重试 type=%s", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("COS 过期扫描失败 prefix=%s type=%s", prefix, type(exc).__name__)
